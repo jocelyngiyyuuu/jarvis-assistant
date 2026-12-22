@@ -5,6 +5,10 @@ import re
 from pathlib import Path
 
 from .text import normalize_text
+from .ai_execution import check_cancelled
+from .dialogue import (CONVERSATION_STYLE, CAPABILITIES, history_messages,
+                       is_action_request, needs_previous_evidence, capability_context,
+                       response_guidance, finalize_reply)
 
 
 AGENT_PROMPT = """/no_think
@@ -24,11 +28,13 @@ Câu hỏi về file phải gọi search_files trước; câu hỏi về trạng
 get_system_status trước. Câu hỏi kiến thức chung không cần công cụ.
 """
 
-GENERAL_CHAT_PROMPT = """/no_think
-Bạn là Jarvis. Trả lời tiếng Việt rõ ràng, ngắn gọn và theo ngữ cảnh hội thoại.
+AGENT_PROMPT += "\n" + CONVERSATION_STYLE
+
+GENERAL_CHAT_PROMPT = "/no_think\n" + CONVERSATION_STYLE + CAPABILITIES + """
+Tuân thủ yêu cầu về độ dài: nếu người dùng muốn giải thích kỹ thì trả lời đủ ý.
 Không khẳng định đã kiểm tra máy, dữ liệu cá nhân hoặc thông tin thời gian thực.
-Nếu câu hỏi cần dữ liệu hiện tại mà bạn không có, hãy nói rõ giới hạn.
 """
+
 
 READ_ONLY_TOOLS = [
     {
@@ -83,12 +89,20 @@ class ReadOnlyAgent:
     @staticmethod
     def required_tool(prompt):
         """Require evidence for clear requests about the user's local data."""
-        plain = normalize_text(prompt)
+        plain = re.sub(r"[^\w\s]", " ", normalize_text(prompt))
         if any(term in plain for term in ("loi nhac", "lich nhac", "se nhac")):
             return "list_pending_reminders"
+        technical_memory = any(term in plain for term in (
+            "bo nho la gi", "bo nho may tinh", "bo nho ram", "bo nho ao",
+            "bo nho dem", "bo nho hoat dong",
+        ))
         if any(term in plain for term in (
-            "ban nho", "bo nho", "ghi nho", "da luu", "so thich cua toi",
-        )):
+            "ban nho", "ghi nho", "da luu", "so thich cua toi",
+        )) or ("bo nho" in plain and not technical_memory):
+            return "search_memory"
+        if re.search(r"\b(?:toi|minh) (?:hoc|thich|song|ten|lam viec)\b", plain) and re.search(
+            r"\b(?:nao|gi|o dau|bao nhieu)\b", plain
+        ):
             return "search_memory"
         if any(term in plain for term in ("file", "tep", "tai lieu")) and any(
             term in plain for term in ("tim", "o dau", "duong dan", "doc")
@@ -106,28 +120,21 @@ class ReadOnlyAgent:
     @staticmethod
     def is_general_question(prompt):
         """Use a short prompt only for clear questions that need no local data."""
+        if ReadOnlyAgent.required_tool(prompt):
+            return False
         plain = normalize_text(prompt)
-        local_terms = (
-            "bo nho", "ghi nho", "ban nho", "da luu", "loi nhac",
-            "lich nhac", "reminder", "tai lieu", "trang thai",
-            "tinh trang", "hien tai", "luc nay", "hom nay", "ngay mai",
+        if (re.search(r"\b(?:la gi|tai sao|vi sao|hoat dong|khac nhau|so sanh|phan biet|dinh nghia)\b", plain)
+                and not re.search(r"\b(?:toi|minh|da luu|trong may|trong file|trong tai lieu|noi dung|hien tai|dang dung|con lai|luc nay)\b", plain)
+                and not is_action_request(prompt)):
+            return True
+        if any(term in plain for term in (
+            "file", "tai lieu", "bo nho", "ghi nho", "ban nho", "da luu",
+            "loi nhac", "lich nhac", "reminder", "trang thai", "tinh trang",
             "may cua toi", "trong may", "he thong", "o dia", "uptime",
-            "cua toi", "toi da", "toi co", "dang dung", "con lai",
-        )
-        if any(term in plain for term in local_terms) or re.search(
-            r"\b(?:file|tep|cpu|ram)\b.*\b(?:dang|hien|bao nhieu|kiem tra)\b",
-            plain,
-        ):
+            "tat pc", "sleep", "man hinh", "hom nay ngay", "may gio",
+        )):
             return False
-        if re.search(r"\b(?:file|tep|mo|dong|tat|bat|xoa|gui|hen|dat|chay|"
-                     r"bam|click|sleep|shutdown)\b", plain):
-            return False
-        return bool(re.search(
-            r"\b(?:la gi|tai sao|vi sao|giai thich|so sanh|khac nhau|"
-            r"nhu the nao|nghia la gi|ke chuyen|xin chao|chao jarvis|"
-            r"cong .+ bang may)\b",
-            plain,
-        ))
+        return not is_action_request(prompt)
 
     def execute_tool(self, name, args):
         """Dispatch by exact allowlist; never execute a model-supplied command."""
@@ -185,26 +192,52 @@ class ReadOnlyAgent:
         return {"error": "Công cụ không được phép"}
 
     def answer(self, prompt, history=()):
-        general_question = self.is_general_question(prompt)
+        check_cancelled()
+        history = history_messages(history)
+        required = self.required_tool(prompt)
+        if required is None and needs_previous_evidence(prompt):
+            for item in reversed(history):
+                if item["role"] == "user":
+                    required = self.required_tool(item["content"])
+                    break
+        general_question = self.is_general_question(prompt) and required is None
         messages = [{"role": "system", "content": (
             GENERAL_CHAT_PROMPT if general_question else AGENT_PROMPT
-        )}]
-        for item in list(history)[-8:]:
-            if item.get("role") in {"user", "assistant"}:
-                messages.append({
-                    "role": item["role"], "content": str(item.get("content", ""))[:1200]
-                })
+        ) + capability_context(prompt) + response_guidance(prompt)}]
+        messages.extend(history)
         messages.append({"role": "user", "content": str(prompt)[:2000]})
         if general_question:
             response = self.core.local_ai.tool_chat(messages, [])
             answer = response.get("content", "").strip()
             if answer:
-                return answer, []
+                return finalize_reply(answer, prompt), []
             messages[0]["content"] = AGENT_PROMPT
         trace = []
-        required = self.required_tool(prompt)
+        # These two tools have no model-chosen arguments. Fetch evidence directly
+        # to avoid a separate inference turn merely to request the same data.
+        if required in {"get_system_status", "list_pending_reminders"}:
+            check_cancelled()
+            try:
+                result = self.execute_tool(required, {})
+            except (OSError, ValueError) as error:
+                result = {"error": str(error)[:300]}
+            trace.append(required)
+            messages.append({
+                "role": "assistant", "content": "", "tool_calls": [{
+                    "function": {"name": required, "arguments": {}}
+                }],
+            })
+            messages.append({
+                "role": "tool", "tool_name": required,
+                "content": json.dumps(result, ensure_ascii=False)[:5000],
+            })
+            response = self.core.local_ai.tool_chat(messages, [])
+            check_cancelled()
+            if response.get("content", "").strip():
+                return response["content"].strip(), trace
         retried_missing_tool = False
         for _turn in range(self.max_turns):
+            check_cancelled()
             response = self.core.local_ai.tool_chat(messages, READ_ONLY_TOOLS)
             calls = response.get("tool_calls") or []
             if not calls:
@@ -232,6 +265,7 @@ class ReadOnlyAgent:
                         args = json.loads(args)
                     except json.JSONDecodeError:
                         args = {}
+                check_cancelled()
                 try:
                     result = self.execute_tool(name, args)
                 except (OSError, ValueError) as error:

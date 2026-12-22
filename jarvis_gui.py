@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import json
 import os
-import socket
+import time
+import uuid
 import subprocess
 import threading
 from datetime import datetime
@@ -16,12 +17,14 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk, Pango
 
+from jarvis_core.ipc_client import send_request
 from jarvis_core.runtime import JarvisCore
 from jarvis_core.help_catalog import HELP_CATEGORIES
 
 
 BASE_DIR = Path(__file__).resolve().parent
 CORE = JarvisCore(BASE_DIR)
+HELP_COLLAPSED = Path(GLib.get_user_config_dir()) / "jarvis" / "help-collapsed"
 IPC_SOCKET_PATH = Path(os.getenv("XDG_RUNTIME_DIR", "/tmp")) / f"jarvis-{os.getuid()}.sock"
 
 
@@ -37,6 +40,8 @@ headerbar { background-color: #2c1628; color: #ffffff; border-bottom: 3px solid 
 .content-list { background-color: #29252b; color: #f2eff2; }
 .page-title { font-size: 27px; font-weight: 700; }
 .muted { color: #aaa3aa; }
+button.cancel-ai { background: #49303b; color: #ffe1e7; border: 1px solid #815667; }
+button.cancel-ai:disabled { background: #29252b; color: #88818a; border-color: #464047; }
 .card { background-color: #302b31; color: #f7f4f7; border: 1px solid #514a52; border-radius: 10px; padding: 16px; }
 .assistant-card { border-left: 4px solid #e95420; }
 .zalo-summary-card { background-color: #29262d; border-left: 4px solid #55c2ff; padding: 18px 20px; }
@@ -234,25 +239,11 @@ class JarvisWindow(Gtk.ApplicationWindow):
 
         threading.Thread(target=runner, daemon=True).start()
 
-    def _run_legacy_command(self, command, *, silent=False):
-        request = json.dumps(
-            {"source": "gtk", "command": command, "silent": silent},
-            ensure_ascii=False,
-        ).encode("utf-8") + b"\n"
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(120)
-            client.connect(str(IPC_SOCKET_PATH))
-            client.sendall(request)
-            buffer = b""
-            while b"\n" not in buffer:
-                chunk = client.recv(65536)
-                if not chunk:
-                    raise RuntimeError("Jarvis nền đã đóng kết nối.")
-                buffer += chunk
-        payload = json.loads(buffer.split(b"\n", 1)[0].decode("utf-8"))
-        if not payload.get("ok"):
-            raise RuntimeError(payload.get("response", "Lệnh thất bại."))
-        return payload["response"]
+    def _run_legacy_command(self, command, *, silent=False, request_id=None, on_progress=None):
+        return send_request(IPC_SOCKET_PATH, {
+            "source": "gtk", "command": command, "silent": silent,
+            "request_id": request_id or "", "progress": on_progress is not None,
+        }, on_progress=on_progress)
 
     def _set_voice_switch_state(self, enabled, status):
         self.voice_switch_updating = True
@@ -389,7 +380,7 @@ class JarvisWindow(Gtk.ApplicationWindow):
 
     def _append_conversation_event(self, row):
         self.last_conversation_id = max(self.last_conversation_id, row["id"])
-        source_names = {"gtk": "Ứng dụng", "discord": "Discord", "terminal": "Terminal"}
+        source_names = {"gtk": "Ứng dụng", "discord": "Discord", "terminal": "Terminal", "notification": "Thông báo"}
         source = source_names.get(row["source"], row["source"])
         if row["role"] == "assistant":
             self._append_chat(f"Jarvis · {source}\n{row['content']}", assistant=True)
@@ -418,7 +409,16 @@ class JarvisWindow(Gtk.ApplicationWindow):
         self.send_button.add_css_class("suggested-action")
         self.send_button.connect("clicked", self._send_chat)
         composer.append(self.send_button)
+        self.cancel_ai_button = Gtk.Button(label="Dừng AI")
+        self.cancel_ai_button.add_css_class("cancel-ai")
+        self.cancel_ai_button.set_sensitive(False)
+        self.cancel_ai_button.connect("clicked", self._cancel_chat_ai)
+        composer.append(self.cancel_ai_button)
         page.append(composer)
+        self.chat_progress_label = Gtk.Label(label="", xalign=0, wrap=True)
+        self.chat_progress_label.add_css_class("muted")
+        page.append(self.chat_progress_label)
+        self.chat_request_id = None
         help_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         help_panel.add_css_class("help-panel")
         help_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -430,7 +430,13 @@ class JarvisWindow(Gtk.ApplicationWindow):
             "clicked", lambda _button: self._send_command_text("có gì mới")
         )
         help_header.append(whats_new)
+        self.help_toggle = Gtk.Button()
+        help_header.append(self.help_toggle)
         help_panel.append(help_header)
+        self.help_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        help_panel.append(self.help_body)
+        self._set_help_collapsed(HELP_COLLAPSED.is_file())
+        self.help_toggle.connect("clicked", self._toggle_help)
         categories = Gtk.FlowBox(
             selection_mode=Gtk.SelectionMode.NONE,
             column_spacing=6,
@@ -441,19 +447,36 @@ class JarvisWindow(Gtk.ApplicationWindow):
             button = Gtk.Button(label=f"{category['icon']} {category['title']}")
             button.connect("clicked", self._select_help_category, key)
             categories.insert(button, -1)
-        help_panel.append(categories)
+        self.help_body.append(categories)
         self.help_commands = Gtk.FlowBox(
             selection_mode=Gtk.SelectionMode.NONE,
             column_spacing=6,
             row_spacing=6,
             max_children_per_line=5,
         )
-        help_panel.append(self.help_commands)
+        self.help_body.append(self.help_commands)
         page.append(help_panel)
-        privacy = Gtk.Label(label=f"{CORE.local_ai.model} chạy local · Nội dung không rời khỏi máy")
+        privacy = Gtk.Label(label=f"{CORE.local_ai.model} chạy local · Tìm web khi có yêu cầu")
         privacy.add_css_class("muted")
         page.append(privacy)
         return page
+
+    def _set_help_collapsed(self, collapsed):
+        self.help_body.set_visible(not collapsed)
+        self.help_toggle.set_label("▾ Mở rộng" if collapsed else "▴ Thu gọn")
+        self.help_toggle.update_state([Gtk.AccessibleState.EXPANDED], [not collapsed])
+
+    def _toggle_help(self, _button):
+        collapsed = self.help_body.get_visible()
+        self._set_help_collapsed(collapsed)
+        try:
+            if collapsed:
+                HELP_COLLAPSED.parent.mkdir(parents=True, exist_ok=True)
+                HELP_COLLAPSED.touch()
+            else:
+                HELP_COLLAPSED.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"Không lưu được trạng thái khung chức năng: {error}")
 
     def _append_chat(self, text, assistant=False):
         card = self._card(text)
@@ -466,6 +489,7 @@ class JarvisWindow(Gtk.ApplicationWindow):
         self.chat_box.append(card)
         GLib.idle_add(self._scroll_chat_to_bottom)
         GLib.timeout_add(80, self._scroll_chat_to_bottom)
+
 
     def _scroll_chat_to_bottom(self):
         adjustment = self.chat_scroll.get_vadjustment()
@@ -483,15 +507,60 @@ class JarvisWindow(Gtk.ApplicationWindow):
         if not command or not self.send_button.get_sensitive():
             return
         self.send_button.set_sensitive(False)
+        self.chat_entry.set_sensitive(False)
+        request_id = uuid.uuid4().hex
+        self.chat_request_id = request_id
+        started = time.monotonic()
+        stage = ["Đang kết nối Jarvis…"]
+
+        def tick():
+            if self.chat_request_id != request_id:
+                return False
+            self.chat_progress_label.set_text(f"{stage[0]} · {int(time.monotonic() - started)} giây")
+            return True
+
+        def progress(payload):
+            def update():
+                if self.chat_request_id == request_id:
+                    stage[0] = payload.get("message", "Đang xử lý…")
+                    self.cancel_ai_button.set_sensitive(bool(payload.get("cancellable")))
+                    tick()
+                return False
+            GLib.idle_add(update)
 
         def work():
-            return self._run_legacy_command(command)
+            return self._run_legacy_command(command, request_id=request_id, on_progress=progress)
 
         def done(response):
+            self.chat_request_id = None
             self.send_button.set_sensitive(True)
+            self.chat_entry.set_sensitive(True)
+            self.cancel_ai_button.set_sensitive(False)
+            self.chat_progress_label.set_text("")
             if response.startswith("Không thể hoàn thành:"):
                 self._append_chat(response, assistant=True)
             self._sync_conversation()
+            self.chat_entry.grab_focus()
+            return False
+
+        tick()
+        GLib.timeout_add_seconds(1, tick)
+        self._run_background(work, done)
+
+    def _cancel_chat_ai(self, _button):
+        request_id = self.chat_request_id
+        if not request_id:
+            return
+        self.cancel_ai_button.set_sensitive(False)
+
+        def work():
+            return send_request(IPC_SOCKET_PATH, {
+                "source": "gtk", "request_id": request_id, "cancel": True,
+            }, timeout=5)
+
+        def done(response):
+            if self.chat_request_id == request_id:
+                self.chat_progress_label.set_text(response)
             return False
 
         self._run_background(work, done)

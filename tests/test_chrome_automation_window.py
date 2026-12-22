@@ -47,6 +47,45 @@ class ManagedDesktopWindowTests(unittest.TestCase):
         self.assertFalse(success)
         self.assertEqual(closed, 0)
 
+    def test_close_all_preserves_every_terminal_and_revalidates_chrome(self):
+        manager = FileWindowManager()
+        windows = [
+            {"id": "0xhost", "class": "gnome-terminal-server.Gnome-terminal"},
+            {"id": "0xterminal", "class": "org.gnome.Terminal"},
+            {"id": "0xchrome", "class": "google-chrome.Google-chrome"},
+            {"id": "0xapp", "class": "code.Code"},
+        ]
+        with patch.object(manager, "_verified_windows", return_value=windows), patch.object(
+            manager, "_verified_snapshot_ids", return_value={"0xhost", "0xterminal"}
+        ), patch.object(manager, "_window_pid", return_value=123), patch.object(
+            manager, "_process_start_time", return_value="start"
+        ), patch.object(
+            manager, "_chrome_process_profile", return_value=("--profile-directory=Default",)
+        ), patch("jarvis_core.window_manager.subprocess.run", return_value=Mock(returncode=0)) as run:
+            success, closed, remaining = manager.close_all_gui_windows(
+                preserved_class_components={"terminal", "gnome-terminal-server"},
+                preserved_window_ids={"0xhost"},
+            )
+
+        self.assertTrue(success)
+        self.assertEqual((closed, remaining), (2, []))
+        closed_ids = {call.args[0][2] for call in run.call_args_list}
+        self.assertEqual(closed_ids, {"0xchrome", "0xapp"})
+
+    def test_close_all_skips_chrome_when_process_changes_before_close(self):
+        manager = FileWindowManager()
+        windows = [{"id": "0xchrome", "class": "google-chrome.Google-chrome"}]
+        with patch.object(manager, "_verified_windows", return_value=windows), patch.object(
+            manager, "_window_pid", side_effect=[123, 456]
+        ), patch.object(manager, "_process_start_time", return_value="start"), patch.object(
+            manager, "_chrome_process_profile", return_value=("--profile-directory=Default",)
+        ), patch("jarvis_core.window_manager.subprocess.run") as run:
+            success, closed, remaining = manager.close_all_gui_windows()
+
+        self.assertFalse(success)
+        self.assertEqual((closed, remaining), (0, ["0xchrome"]))
+        run.assert_not_called()
+
     def test_hosting_window_lookup_is_unverifiable_when_enumeration_fails(self):
         manager = FileWindowManager()
         with patch(
@@ -79,6 +118,21 @@ class ManagedDesktopWindowTests(unittest.TestCase):
             self.assertTrue(manager.track_opened_window(
                 "vscode", set(), expected_title="Jarvis VS Code",
                 allowed_classes={"code"}, timeout=0.01,
+            ))
+        self.assertEqual(manager.last_windows["vscode"]["id"], "0x3")
+
+    def test_named_app_tracking_accepts_snap_code_class(self):
+        manager = FileWindowManager()
+        windows = [
+            {"id": "0x2", "class": "code_code.evil", "title": "Impostor"},
+            {"id": "0x3", "class": "code_code.code_code", "title": "VS Code"},
+        ]
+        with patch.object(manager, "list_windows", return_value=windows), patch.object(
+            manager, "_window_pid", return_value=222
+        ), patch.object(manager, "_process_start_time", return_value="100"):
+            self.assertTrue(manager.track_opened_window(
+                "vscode", set(), allowed_classes={"code", "code_code"},
+                timeout=0.01,
             ))
         self.assertEqual(manager.last_windows["vscode"]["id"], "0x3")
 

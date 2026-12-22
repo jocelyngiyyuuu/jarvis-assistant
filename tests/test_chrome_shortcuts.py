@@ -39,8 +39,28 @@ class ChromeShortcutTests(unittest.TestCase):
             timeout=3,
         )
 
+    def test_stale_xauthority_is_refreshed_even_when_display_exists(self):
+        completed = Mock(
+            returncode=0,
+            stdout=(
+                "DISPLAY=:0\n"
+                "WAYLAND_DISPLAY=wayland-0\n"
+                "XAUTHORITY=/run/user/1000/current-xwayland-auth\n"
+            ),
+        )
+        with patch.dict(os.environ, {
+            "DISPLAY": ":0",
+            "XAUTHORITY": "/run/user/1000/old-xwayland-auth",
+        }, clear=True), patch("jarvis.subprocess.run", return_value=completed) as run:
+            self.assertTrue(jarvis._refresh_graphical_environment())
+            self.assertEqual(
+                os.environ["XAUTHORITY"],
+                "/run/user/1000/current-xwayland-auth",
+            )
+        run.assert_called_once()
+
     def test_vscode_open_aborts_when_window_snapshot_is_unverifiable(self):
-        with patch.object(
+        with patch("jarvis._refresh_graphical_environment"), patch.object(
             jarvis.FILE_WINDOWS, "snapshot_ids", return_value=None
         ), patch("jarvis.subprocess.Popen") as popen:
             self.assertFalse(jarvis.open_vscode())
@@ -74,7 +94,7 @@ class ChromeShortcutTests(unittest.TestCase):
         self.assertEqual(jarvis.last_command_response, "✅ Đã mở GitHub.")
 
     def test_open_folder_tracks_window_for_paired_close(self):
-        with patch.object(jarvis.Path, "exists", return_value=True), patch.object(
+        with patch("jarvis._refresh_graphical_environment"), patch.object(jarvis.Path, "exists", return_value=True), patch.object(
             jarvis.FILE_WINDOWS, "snapshot_ids", return_value={"0x1"}
         ), patch("jarvis.subprocess.Popen"), patch.object(
             jarvis.FILE_WINDOWS, "track_opened_path", return_value=True
@@ -118,6 +138,12 @@ class ChromeShortcutTests(unittest.TestCase):
 
 
 class ChromeShortcutCloseTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch("jarvis._refresh_graphical_environment", return_value=True))
+        # These tests cover the X11 fallback. Never contact the live GNOME
+        # bridge, which would close the user's actual desktop windows.
+        self.enterContext(patch.object(jarvis.WINDOW_INVENTORY, "close_all", return_value=None))
+
     async def test_chrome_close_failure_retains_exact_ownership_for_retry(self):
         jarvis.youtube_page_id = 17
         jarvis.youtube_videos = [{"id": "owned"}]
@@ -175,8 +201,8 @@ class ChromeShortcutCloseTests(unittest.IsolatedAsyncioTestCase):
         exact_automation.assert_called_once()
         self.assertNotIn("pkill", inspect.getsource(jarvis.close_chrome))
 
-    async def test_close_all_closes_all_gui_windows_but_preserves_jarvis_and_discord(self):
-        with patch.object(
+    async def test_close_all_closes_all_gui_windows_but_preserves_jarvis_and_terminal(self):
+        with patch.object(jarvis.WINDOW_INVENTORY, "close_all", return_value=None), patch.object(
             jarvis.FILE_WINDOWS, "window_ids_for_pid_ancestry",
             return_value={"0xhost"},
         ), patch.object(
@@ -187,10 +213,22 @@ class ChromeShortcutCloseTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertTrue(await jarvis.close_all_managed_apps())
         close.assert_called_once_with(
-            preserved_class_components={"discord", "jarvis"},
+            preserved_class_components={
+                "jarvis", "terminal", "gnome-terminal",
+                "gnome-terminal-server", "xterm", "konsole", "kitty",
+                "alacritty", "tilix", "xfce4-terminal", "terminator",
+                "foot", "wezterm", "ghostty", "guake", "ptyxis",
+                "kgx", "gnome-console",
+            },
             preserved_window_ids={"0xhost"},
         )
         self.assertIn("7 cửa sổ", jarvis.last_command_response)
+        self.assertIn("Terminal", jarvis.last_command_response)
+
+    async def test_tat_tat_ca_routes_to_bulk_close(self):
+        with patch("jarvis.close_all_managed_apps", new=AsyncMock(return_value=True)) as close:
+            self.assertTrue(await jarvis.route_command("tắt tất cả", allow_local_ai=False))
+        close.assert_awaited_once_with()
 
     async def test_close_all_partial_failure_keeps_ownership_for_retry(self):
         before = dict(jarvis.FILE_WINDOWS.last_windows)
@@ -287,7 +325,7 @@ class ChromeShortcutCloseTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(jarvis.open_vscode())
         self.assertIn("--new-window", popen.call_args.args[0])
         track.assert_called_once_with(
-            "vscode", {"0x1"}, allowed_classes={"code"}
+            "vscode", {"0x1"}, allowed_classes={"code", "code_code"}
         )
 
         with patch.object(

@@ -10,10 +10,15 @@ from pathlib import Path
 from .text import normalize_text
 
 
+class NativeSnapshot(frozenset):
+    """GNOME stable sequences. Never compare these with X11 window IDs."""
+
+
 class FileWindowManager:
     """Best-effort window tracking through wmctrl, without killing an app."""
 
-    def __init__(self):
+    def __init__(self, inventory=None):
+        self.inventory = inventory
         self.last_windows = {
             "file": None, "folder": None, "terminal": None,
             "vscode": None, "system-monitor": None,
@@ -90,8 +95,19 @@ class FileWindowManager:
         windows = self.list_windows()
         return windows if self._last_enumeration_ok else None
 
-    def snapshot_ids(self):
+    def snapshot_ids(self, *, native=False):
+        if native and self.inventory is not None:
+            rows = self.inventory.list_windows()
+            if rows is not None:
+                return NativeSnapshot(row["sequence"] for row in rows)
         return self._verified_snapshot_ids()
+
+    def _tracking_windows(self, previous_ids):
+        if isinstance(previous_ids, NativeSnapshot):
+            rows = self.inventory.list_windows()
+            return [{"id": row["sequence"], "class": row["wm_class"],
+                     "title": row["title"], "native": row} for row in rows or []]
+        return self.list_windows()
 
     def _verified_snapshot_ids(self):
         windows = self._verified_windows()
@@ -103,7 +119,7 @@ class FileWindowManager:
         self, previous_ids, *, file_manager_only=False, expected_pid=None
     ):
         """Rollback only a new window tied to the exact launched process."""
-        if expected_pid is None:
+        if expected_pid is None or isinstance(previous_ids, NativeSnapshot):
             return False
         windows = self._verified_windows()
         if windows is None:
@@ -143,7 +159,7 @@ class FileWindowManager:
         deadline = time.monotonic() + timeout
         candidates = []
         while time.monotonic() < deadline:
-            windows = self.list_windows()
+            windows = self._tracking_windows(previous_ids)
             expected_titles = {path.name or "Home"}
             if path == Path.home():
                 expected_titles.add("Home")
@@ -166,16 +182,15 @@ class FileWindowManager:
             return False
 
         selected = candidates[0]
-        pid = self._window_pid(selected["id"])
+        pid = (selected["native"]["pid"] if "native" in selected
+               else self._window_pid(selected["id"]))
         start_time = self._process_start_time(pid) if pid is not None else None
         if pid is None or start_time is None:
             self.last_windows[kind] = None
             self.path_windows.pop(str(path.resolve()), None)
             return False
         identity = {
-            "id": selected["id"],
-            "class": selected["class"],
-            "title": selected["title"],
+            **selected,
             "path": str(path.resolve()),
             "pid": pid,
             "start_time": start_time,
@@ -185,57 +200,52 @@ class FileWindowManager:
         return True
 
     def track_opened_window(
-        self, kind, previous_ids, timeout=3.0, expected_title=None,
+        self, kind, previous_ids, timeout=None, expected_title=None,
         allowed_classes=None,
     ):
         """Remember one newly-created desktop window for a named managed kind."""
+        if timeout is None:
+            timeout = 10.0 if kind == "vscode" else 3.0
         deadline = time.monotonic() + timeout
+        allowed = {str(value).casefold() for value in allowed_classes or ()}
+
+        def matches(window):
+            cls = window.get("class", "").casefold()
+            if kind == "terminal" and not any(token in cls for token in (
+                "terminal", "console", "ptyxis", "kgx", "konsole", "xterm", "tilix",
+            )):
+                return False
+            if "native" in window and kind == "vscode":
+                # Only the explicitly requested profile, never an unrelated launch.
+                if "jarvis" not in window["title"].casefold().split(" - "):
+                    return False
+            if allowed:
+                components = set(re.split(r"[.\s]+", cls)) - {""}
+                if len(components) != 1 or not components <= allowed:
+                    return False
+            return not expected_title or str(expected_title).casefold() in window.get("title", "").casefold()
+
         candidates = []
         while time.monotonic() < deadline:
             candidates = [
-                window for window in self.list_windows()
-                if window["id"] not in previous_ids
+                window for window in self._tracking_windows(previous_ids)
+                if window["id"] not in previous_ids and matches(window)
             ]
             if candidates:
                 break
             time.sleep(0.15)
-        if kind == "terminal":
-            terminal_tokens = (
-                "terminal", "console", "ptyxis", "kgx", "konsole", "xterm", "tilix",
-            )
-            candidates = [
-                window for window in candidates
-                if any(token in window.get("class", "").casefold() for token in terminal_tokens)
-            ]
-        if allowed_classes:
-            allowed = {str(value).casefold() for value in allowed_classes}
-            candidates = [
-                window for window in candidates
-                if {
-                    part for part in re.split(
-                        r"[.\s]+", window.get("class", "").casefold()
-                    ) if part
-                } == allowed
-            ]
-        if expected_title:
-            expected = str(expected_title).casefold()
-            candidates = [
-                window for window in candidates
-                if expected in window.get("title", "").casefold()
-            ]
         if len(candidates) != 1:
             self.last_windows[kind] = None
             return False
         selected = candidates[0]
-        pid = self._window_pid(selected["id"])
+        pid = (selected["native"]["pid"] if "native" in selected
+               else self._window_pid(selected["id"]))
         start_time = self._process_start_time(pid) if pid is not None else None
         if pid is None or start_time is None:
             self.last_windows[kind] = None
             return False
         self.last_windows[kind] = {
-            "id": selected["id"],
-            "class": selected["class"],
-            "title": selected["title"],
+            **selected,
             "path": selected["title"],
             "pid": pid,
             "start_time": start_time,
@@ -243,6 +253,14 @@ class FileWindowManager:
         return True
 
     def _close_identity(self, tracked, kind_label, clear):
+        if "native" in tracked:
+            if self._process_start_time(tracked["pid"]) != tracked["start_time"]:
+                clear()
+                return False, f"Không còn xác minh được tiến trình {kind_label}."
+            if not self.inventory.close_window(tracked["native"], require_title=True):
+                return False, f"Chưa xác minh được việc đóng cửa sổ {kind_label}."
+            clear()
+            return True, f"Đã đóng cửa sổ {kind_label}."
         windows = self._verified_windows()
         if windows is None:
             return False, "Không thể xác minh danh sách cửa sổ; không đóng bừa."
@@ -381,6 +399,20 @@ class FileWindowManager:
                 preserved.add(window["id"])
         return preserved
 
+    @staticmethod
+    def _chrome_process_profile(pid):
+        """Identify the live Chrome process and its profile command flags."""
+        try:
+            raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+        except (OSError, TypeError, ValueError):
+            return None
+        args = [part.decode(errors="replace") for part in raw.split(b"\0") if part]
+        if not args or not re.search(r"chrome|chromium", Path(args[0]).name.casefold()):
+            return None
+        return tuple(sorted(arg for arg in args[1:] if arg.startswith((
+            "--profile-directory=", "--user-data-dir=",
+        ))))
+
     def close_all_gui_windows(
         self, *, preserved_class_components=None, preserved_window_ids=None
     ):
@@ -393,6 +425,7 @@ class FileWindowManager:
         if windows is None:
             return False, 0, ["unverifiable-window-enumeration"]
         targets = []
+        unverifiable = []
         for window in windows:
             if window["id"] in preserved_ids:
                 continue
@@ -403,31 +436,60 @@ class FileWindowManager:
             }
             if components & preserved:
                 continue
-            targets.append(window["id"])
+            chrome = bool(re.search(r"chrome|chromium", window.get("class", ""), re.I))
+            if chrome:
+                pid = self._window_pid(window["id"])
+                start_time = self._process_start_time(pid) if pid is not None else None
+                profile = self._chrome_process_profile(pid) if pid is not None else None
+                if start_time is None or profile is None:
+                    unverifiable.append(window["id"])
+                    continue
+                targets.append((window, pid, start_time, profile))
+            else:
+                targets.append((window, None, None, None))
         if not targets:
-            return True, 0, []
+            return not unverifiable, 0, unverifiable
 
-        for window_id in targets:
+        requested = []
+        for window, pid, start_time, profile in targets:
+            window_id = window["id"]
+            if pid is not None:
+                current = self._verified_windows()
+                same_window = current is not None and any(
+                    item["id"] == window_id and item.get("class", "").casefold()
+                    == window.get("class", "").casefold() for item in current
+                )
+                current_pid = self._window_pid(window_id) if same_window else None
+                if (current_pid != pid
+                        or self._process_start_time(current_pid) != start_time
+                        or self._chrome_process_profile(current_pid) != profile):
+                    unverifiable.append(window_id)
+                    continue
             try:
-                subprocess.run(
+                result = subprocess.run(
                     ["wmctrl", "-ic", window_id], stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, check=False, timeout=2,
                 )
+                if result.returncode == 0:
+                    requested.append(window_id)
+                else:
+                    unverifiable.append(window_id)
             except (FileNotFoundError, subprocess.SubprocessError):
-                pass
+                unverifiable.append(window_id)
 
         deadline = time.monotonic() + 5.0
-        remaining = set(targets)
+        remaining = set(requested)
         while time.monotonic() < deadline:
             current_ids = self._verified_snapshot_ids()
             if current_ids is None:
-                return False, len(targets) - len(remaining), sorted(remaining)
-            remaining = set(targets) & current_ids
+                return False, len(requested) - len(remaining), sorted(set(unverifiable) | remaining)
+            remaining = set(requested) & current_ids
             if not remaining:
                 break
             time.sleep(0.1)
-        closed = len(targets) - len(remaining)
-        return not remaining, closed, sorted(remaining)
+        closed = len(requested) - len(remaining)
+        unresolved = sorted(set(unverifiable) | remaining)
+        return not unresolved, closed, unresolved
 
     def track_process(self, kind, process):
         """Track an exact child process created for one managed app window."""
@@ -660,7 +722,18 @@ class ChromeWindowManager(FileWindowManager):
         self.automation_window_id = selected_id
         return True
 
-    def track_profile_window(self, profile, previous_ids, timeout=10.0, site_key=None):
+    def github_launch_visible(self, profile, previous_ids, launch_pid):
+        matches = [
+            window for window in self.list_windows()
+            if window["id"] not in previous_ids
+            and window["class"].casefold() == "github.com.google-chrome"
+            and self._window_pid(window["id"]) == launch_pid
+        ]
+        return len(matches) == 1 and self._process_has_profile(launch_pid, profile)
+
+    def track_profile_window(self, profile, previous_ids, timeout=None, site_key=None):
+        if timeout is None:
+            timeout = 3.0 if site_key == "github" else 10.0
         deadline = time.monotonic() + timeout
         candidates = []
         stable_identity = None
@@ -678,7 +751,7 @@ class ChromeWindowManager(FileWindowManager):
                     github_title = normalize_text(window.get("title", ""))
                     if (
                         github_class != "github.com.google-chrome"
-                        or github_title != "github"
+                        or not (github_title == "github" or github_title.startswith("github · "))
                     ):
                         continue
                 pid = self._window_pid(window["id"])
@@ -709,7 +782,7 @@ class ChromeWindowManager(FileWindowManager):
             else:
                 stable_identity = None
                 stable_count = 0
-            time.sleep(0.15)
+            time.sleep(0.08 if site_key == "github" else 0.15)
         if len(candidates) != 1 or (site_key == "github" and stable_count < 3):
             return False
         selected = candidates[0]

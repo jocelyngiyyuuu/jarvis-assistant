@@ -3,13 +3,29 @@
 #include <IRremoteESP8266.h>
 #include <IRsend.h>
 #include <IRutils.h>
+#include <WiFi.h>
 #include <driver/i2s.h>
+#include <lwip/sockets.h>
 #include <math.h>
 #include <string.h>
+
+void startDiscordWake();
+bool discordWakePending();
+int discordWakeStatus();
+bool configureDiscordWake(char *settings);
 
 namespace {
 constexpr uint16_t kReceivePin = 7;
 constexpr uint16_t kTransmitPin = 8;
+constexpr uint8_t kWakeButtonPin = 9;
+constexpr uint16_t kWakePort = 9;
+constexpr uint32_t kWakeButtonDebounceMs = 35;
+#if __has_include("wake_targets.local.h")
+#include "wake_targets.local.h"
+#else
+#include "wake_targets.example.h"
+#warning "Set wake_targets.local.h before flashing for real Wake-on-LAN targets"
+#endif
 constexpr uint16_t kCaptureBufferSize = 1024;
 constexpr uint8_t kCaptureTimeoutMs = 50;
 constexpr i2s_port_t kI2sPort = I2S_NUM_0;
@@ -61,10 +77,88 @@ double impulseMaxHighFreqRatio = 0;
 uint32_t firstImpulseMs = 0;
 bool firstImpulseStrong = false;
 uint32_t cooldownUntilMs = 0;
-char usbCommand[32] = {};
+char usbCommand[256] = {};
 size_t usbCommandLength = 0;
+bool usbCommandOverflow = false;
+int wakeButtonReading = HIGH;
+int wakeButtonStable = HIGH;
+uint32_t wakeButtonChangedAt = 0;
+uint32_t discordWakeCount = 0;
 bool fanAssumedOn = false;
 bool fanSwingAssumedOn = false;
+
+void wakeComputers() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WOL: WIFI NOT CONNECTED");
+    return;
+  }
+
+  const int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  const int allowBroadcast = 1;
+  if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &allowBroadcast,
+                          sizeof(allowBroadcast)) < 0) {
+    if (fd >= 0) close(fd);
+    Serial.println("WOL: SOCKET FAILED");
+    return;
+  }
+
+  sockaddr_in target{};
+  target.sin_family = AF_INET;
+  target.sin_port = htons(kWakePort);
+  target.sin_addr.s_addr = static_cast<uint32_t>(WiFi.broadcastIP());
+
+  uint8_t packet[102];
+  memset(packet, 0xFF, 6);
+  for (const auto &mac : kWakeMacs) {
+    for (size_t copy = 0; copy < 16; ++copy) {
+      memcpy(packet + 6 + copy * sizeof(mac), mac, sizeof(mac));
+    }
+    uint8_t sent = 0;
+    for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+      if (sendto(fd, packet, sizeof(packet), 0,
+                 reinterpret_cast<const sockaddr *>(&target), sizeof(target)) == sizeof(packet)) {
+        ++sent;
+      }
+    }
+    Serial.printf("WOL: %u PACKETS FOR %02X:%02X:%02X:%02X:%02X:%02X\n",
+                  sent, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  }
+  close(fd);
+}
+
+void processWakeButton() {
+  const int reading = digitalRead(kWakeButtonPin);
+  const uint32_t now = millis();
+  if (reading != wakeButtonReading) {
+    wakeButtonReading = reading;
+    wakeButtonChangedAt = now;
+  }
+  if (reading == wakeButtonStable || now - wakeButtonChangedAt < kWakeButtonDebounceMs) {
+    return;
+  }
+  wakeButtonStable = reading;
+  if (reading == LOW) wakeComputers();
+}
+
+void configureWakeWifi(char *settings) {
+  char *separator = strchr(settings, '\t');
+  if (!separator || separator == settings || separator - settings > 32) {
+    Serial.println("WOL: EXPECTED SSID AND PASSWORD SEPARATED BY TAB");
+    return;
+  }
+  *separator = '\0';
+  const char *password = separator + 1;
+  const size_t length = strlen(password);
+  if (length != 0 && (length < 8 || length > 63)) {
+    Serial.println("WOL: INVALID PASSWORD LENGTH");
+    return;
+  }
+  if (WiFi.begin(settings, password) == WL_CONNECT_FAILED) {
+    Serial.println("WOL: WIFI CONFIGURATION FAILED");
+    return;
+  }
+  Serial.println("WOL: CONNECTING TO WIFI");
+}
 
 void sendCommand(const uint8_t command[], const char *name) {
   receiver.disableIRIn();
@@ -135,8 +229,22 @@ void toggleFanFromDoubleClap() {
   ensureFanOff("DOUBLE_CLAP");
 }
 
-void handleUsbCommand(const char *command) {
-  if (strcmp(command, "CMD AC_A") == 0) {
+void handleUsbCommand(char *command) {
+  constexpr char kWifiPrefix[] = "CMD WOL_WIFI ";
+  constexpr char kDiscordPrefix[] = "CMD WOL_DISCORD ";
+  if (strncmp(command, kDiscordPrefix, sizeof(kDiscordPrefix) - 1) == 0) {
+    const bool saved = configureDiscordWake(command + sizeof(kDiscordPrefix) - 1);
+    Serial.println(saved ? "WOL: DISCORD SAVED, RESTART" : "WOL: DISCORD CONFIG FAILED");
+  } else if (strncmp(command, kWifiPrefix, sizeof(kWifiPrefix) - 1) == 0) {
+    configureWakeWifi(command + sizeof(kWifiPrefix) - 1);
+  } else if (strcmp(command, "CMD WOL") == 0) {
+    wakeComputers();
+  } else if (strcmp(command, "CMD WOL_STATUS") == 0) {
+    Serial.printf("WOL: WIFI %s IP %s DISCORD %d WAKE %lu\n",
+                  WiFi.status() == WL_CONNECTED ? "CONNECTED" : "OFFLINE",
+                  WiFi.localIP().toString().c_str(), discordWakeStatus(),
+                  static_cast<unsigned long>(discordWakeCount));
+  } else if (strcmp(command, "CMD AC_A") == 0) {
     sendCommand(kCommandA, "A");
   } else if (strcmp(command, "CMD AC_B") == 0) {
     sendCommand(kCommandB, "B");
@@ -153,26 +261,29 @@ void handleUsbCommand(const char *command) {
   } else if (strcmp(command, "HELP") == 0) {
     Serial.println(
         "CMD AC_A | CMD AC_B | CMD FAN3 | CMD SWING | CMD OFF | "
-        "CMD DEVICE_ON | CMD DEVICE_OFF");
+        "CMD DEVICE_ON | CMD DEVICE_OFF | CMD WOL | CMD WOL_STATUS");
   } else {
-    Serial.printf("IGNORED USB COMMAND: %s\n", command);
+    Serial.println("IGNORED USB COMMAND");
   }
 }
 
 void processUsbCommands() {
   while (Serial.available()) {
-    const char value = static_cast<char>(Serial.read());
+    const unsigned char value = static_cast<unsigned char>(Serial.read());
     if (value == '\n' || value == '\r') {
-      if (usbCommandLength > 0) {
+      if (usbCommandLength > 0 && !usbCommandOverflow) {
         usbCommand[usbCommandLength] = '\0';
         handleUsbCommand(usbCommand);
-        usbCommandLength = 0;
+        memset(usbCommand, 0, sizeof(usbCommand));
       }
-    } else if (value >= 32 && value <= 126 &&
-               usbCommandLength < sizeof(usbCommand) - 1) {
-      usbCommand[usbCommandLength++] = value;
-    } else if (usbCommandLength >= sizeof(usbCommand) - 1) {
       usbCommandLength = 0;
+      usbCommandOverflow = false;
+    } else if (usbCommandOverflow) {
+      continue;
+    } else if (usbCommandLength >= sizeof(usbCommand) - 1) {
+      usbCommandOverflow = true;
+    } else if ((value >= 32 && value != 127) || value == '\t') {
+      usbCommand[usbCommandLength++] = value;
     }
   }
 }
@@ -382,6 +493,14 @@ void setup() {
   receiver.enableIRIn();
   const bool microphoneReady = setupMicrophone();
 
+  pinMode(kWakeButtonPin, INPUT_PULLUP);
+  wakeButtonReading = wakeButtonStable = digitalRead(kWakeButtonPin);
+  WiFi.persistent(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin();
+  startDiscordWake();
+
   Serial.println();
   Serial.println("=== JARVIS ESP32 BRIDGE ===");
   Serial.printf("INMP441 USB audio: %s | SCK=%d WS=%d SD=%d\n",
@@ -395,9 +514,23 @@ void setup() {
 
 void loop() {
   processUsbCommands();
+  processWakeButton();
+  static uint32_t lastWifiAttempt = 0;
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWifiAttempt >= 20000) {
+    lastWifiAttempt = millis();
+    WiFi.reconnect();
+  }
+  if (WiFi.status() == WL_CONNECTED && discordWakePending()) {
+    ++discordWakeCount;
+    wakeComputers();
+  }
 
   if (kUsbAudioStreaming) {
-    streamMicrophoneAudio();
+    if (Serial) {
+      streamMicrophoneAudio();
+    } else {
+      delay(10);
+    }
   } else if (kClapControlEnabled) {
     processMicrophone();
   }

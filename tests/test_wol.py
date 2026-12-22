@@ -77,6 +77,61 @@ class WakeOnLanTests(unittest.IsolatedAsyncioTestCase):
             check=False,
         )
 
+    def test_shutdown_wakes_unreachable_pc_once_then_retries(self):
+        self.enterContext(patch.object(jarvis, "WOL_PC_MAC", "02:00:00:00:00:01"))
+        timeout = Mock(
+            returncode=255,
+            stderr="ssh: connect to host example port 22: Connection timed out",
+        )
+        success = Mock(returncode=0, stderr="")
+        with patch.object(
+            jarvis.subprocess, "run", side_effect=[timeout, success]
+        ) as run, patch.object(
+            jarvis, "send_reliable_wake_on_lan", return_value=15
+        ) as wake, patch.object(jarvis.time, "sleep") as sleep:
+            self.assertTrue(
+                jarvis.shutdown_remote_pc(
+                    "USER", "pc.example", attempts=2, retry_delay=0
+                )
+            )
+        self.assertEqual(run.call_count, 2)
+        wake.assert_called_once_with()
+        sleep.assert_called_once_with(0.0)
+
+    def test_shutdown_does_not_wake_pc_for_authentication_failure(self):
+        denied = Mock(
+            returncode=255,
+            stderr="user@pc: Permission denied (publickey,password,keyboard-interactive).",
+        )
+        with patch.object(
+            jarvis.subprocess, "run", return_value=denied
+        ), patch.object(jarvis, "send_reliable_wake_on_lan") as wake, patch.object(
+            jarvis.time, "sleep"
+        ):
+            with self.assertRaisesRegex(OSError, "xác thực SSH"):
+                jarvis.shutdown_remote_pc(
+                    "USER", "pc.example", attempts=2, retry_delay=0
+                )
+        wake.assert_not_called()
+
+    def test_shutdown_reports_unreachable_pc_without_leaking_target(self):
+        timeout = Mock(
+            returncode=255,
+            stderr="ssh: connect to host secret.example port 22: Connection timed out",
+        )
+        with patch.object(
+            jarvis.subprocess, "run", return_value=timeout
+        ), patch.object(
+            jarvis, "send_reliable_wake_on_lan", side_effect=OSError("broadcast unavailable")
+        ), patch.object(jarvis.time, "sleep"):
+            with self.assertRaises(OSError) as caught:
+                jarvis.shutdown_remote_pc(
+                    "USER", "secret.example", attempts=1, retry_delay=0
+                )
+        detail = str(caught.exception)
+        self.assertIn("không kết nối được", detail)
+        self.assertNotIn("secret.example", detail)
+
     async def test_tat_pc_routes_to_ssh_shutdown(self):
         with patch.object(jarvis, "shutdown_remote_pc", return_value=True) as shutdown:
             handled = await jarvis.route_command(

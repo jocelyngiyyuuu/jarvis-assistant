@@ -116,6 +116,8 @@ class ImpulsePatternDetectorTests(unittest.TestCase):
 
 class VoiceCommandSafetyTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch.object(jarvis.CORE.conversation, "add"))
+        self.enterContext(patch.object(jarvis.CORE.security, "audit"))
         jarvis.last_command_response = None
 
     def test_exact_device_phrase_can_be_found_inside_repeated_vosk_result(self):

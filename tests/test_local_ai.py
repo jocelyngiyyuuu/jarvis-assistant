@@ -129,6 +129,27 @@ class LocalAITests(unittest.TestCase):
         self.assertGreaterEqual(payload["options"]["num_predict"], 800)
         self.assertEqual(message["content"], "Trả lời hoàn chỉnh.")
 
+    def test_tool_chat_can_return_ollama_metrics_without_changing_message(self):
+        client = LocalAI(model="test")
+        response = {
+            "message": {"content": "Sẵn sàng."},
+            "prompt_eval_count": 120,
+            "eval_count": 40,
+            "eval_duration": 2_000_000_000,
+            "load_duration": 100_000_000,
+        }
+        with patch(
+            "jarvis_core.local_ai.urlopen",
+            return_value=self.fake_ollama_response(response),
+        ):
+            message, metrics = client.tool_chat([], [], include_metrics=True)
+
+        self.assertEqual(message, {"content": "Sẵn sàng."})
+        self.assertEqual(metrics["prompt_eval_count"], 120)
+        self.assertEqual(metrics["eval_count"], 40)
+        self.assertEqual(metrics["eval_duration"], 2_000_000_000)
+
+
     def test_zalo_summary_keeps_links_from_original_messages(self):
         client = LocalAI(model="test")
         ollama_result = {

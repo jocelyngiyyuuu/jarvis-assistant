@@ -27,6 +27,15 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from jarvis_core.runtime import JarvisCore
+from jarvis_core.ai_execution import run_ai
+from jarvis_core.dialogue import is_action_request, is_discussion, normalize_request
+from jarvis_core.action_verification import youtube_video_id, verify_youtube_navigation
+from jarvis_core.command_execution import CommandExecutor
+from jarvis_core.codex_terminal import (
+    parse_codex_request, parse_codex_control, CodexSession, cleanup_codex_screenshots,
+)
+from jarvis_core.ipc_commands import CommandServer
+from jarvis_core.gmail_digest import digest_loop, handle_digest_command
 from jarvis_core.help_catalog import (
     HELP_CATEGORIES,
     format_help_category,
@@ -63,17 +72,24 @@ from jarvis_core.windows_audio import (
     build_windows_audio_command,
     parse_windows_audio_output,
 )
+from jarvis_core import windows_daily_doc
+from jarvis_core.windows_youtube import parse_pc_youtube_command, control_pc_youtube
 from jarvis_core.window_manager import (
     ChromeWindowManager,
     FileWindowManager,
+    NativeSnapshot,
     chrome_profile_from_close_command,
 )
+from jarvis_core.window_inventory import WindowInventory, is_protected_window
+from jarvis_core.tab_inventory import TabInventory
 
 
 VERSION = "1.1.0-modular-core"
 
 load_dotenv()
 
+from jarvis_core.wake_alarm import WakeAlarm, esp_command, STOP as ALARM_STOP
+wake_alarm = WakeAlarm()
 discord_client = None
 discord_notification_channel_id = None
 discord_command_lock = asyncio.Lock()
@@ -131,8 +147,12 @@ CORE = JarvisCore(BASE_DIR)
 DESKTOP = DesktopController(BASE_DIR / ".jarvis_data")
 SEMANTIC_DESKTOP = SemanticDesktopController()
 IPC_SOCKET_PATH = Path(os.getenv("XDG_RUNTIME_DIR", "/tmp")) / f"jarvis-{os.getuid()}.sock"
-FILE_WINDOWS = FileWindowManager()
 CHROME_WINDOWS = ChromeWindowManager()
+WINDOW_INVENTORY = WindowInventory()
+FILE_WINDOWS = FileWindowManager(WINDOW_INVENTORY)
+last_window_results = []
+TAB_INVENTORY = TabInventory()
+last_tab_results = []
 TTS_DIR = BASE_DIR / "tts"
 TTS_PYTHON = TTS_DIR / "VieNeu-TTS" / ".venv" / "bin" / "python"
 TTS_ENGINE = TTS_DIR / "tts_engine.py"
@@ -523,6 +543,15 @@ async def handle_exact_voice_device_command(command):
     print(f"Jarvis: Đã thực hiện chính xác lệnh '{normalized}'.", flush=True)
 
 
+def voice_unavailable_message():
+    reasons = []
+    if not VOICE_TRIGGER_ENABLED:
+        reasons.append("Cảm biến giọng nói đang tắt trong cấu hình Jarvis.")
+    if VOICE_AUDIO_FROM_ESP32 and not Path(VOICE_TRIGGER_SERIAL_PORT).exists():
+        reasons.append("Ubuntu chưa thấy ESP32 qua USB. Micro INMP441 cần cáp USB dữ liệu.")
+    return "ℹ️ " + (" ".join(reasons) or "Cảm biến chưa hoạt động. Hãy kiểm tra micro và model giọng nói.")
+
+
 def send_esp32_device_commands(commands):
     """Send commands without leaving USB audio streaming into an unread port."""
     engine = VoiceTriggerEngine(
@@ -570,7 +599,12 @@ async def handle_esp32_device_command(command):
     try:
         await asyncio.to_thread(send_esp32_device_commands, serial_commands)
     except (OSError, ValueError) as error:
-        message = f"❌ Jarvis chưa thể điều khiển ESP32: {error}"
+        if isinstance(error, OSError) and error.errno == 2:
+            message = ("❌ Ubuntu chưa thấy cổng USB của ESP32. Để điều khiển quạt "
+                       "hoặc máy lạnh, hãy nối ESP32 bằng cáp USB dữ liệu. "
+                       "Lệnh hẹn bật máy dùng Wi-Fi riêng.")
+        else:
+            message = f"❌ Jarvis chưa thể điều khiển ESP32: {error}"
         print(f"Jarvis: {message}", flush=True)
         set_command_response(
             message,
@@ -1023,49 +1057,12 @@ async def handle_voice_command(command, trigger):
 # IPC LOCAL - GTK DÙNG CHUNG PHIÊN JARVIS/DISCORD
 # ==========================================================
 
+COMMAND_SERVER = CommandServer()
+COMMAND_EXECUTOR = CommandExecutor()
+
+
 async def _handle_ipc_client(reader, writer):
-    """Nhận từng lệnh JSON qua Unix socket và xử lý trong process Jarvis chính."""
-    global last_command_response, last_response_attachment
-    try:
-        while line := await reader.readline():
-            try:
-                request = json.loads(line.decode("utf-8"))
-                command = str(request.get("command", "")).strip()
-                original_command = command
-                source = str(request.get("source", "gtk")).strip() or "gtk"
-                silent = bool(request.get("silent", False))
-                if not command:
-                    raise ValueError("Lệnh không được để trống.")
-                if not silent:
-                    CORE.conversation.add(source, "user", command)
-                command, confirmation_note = resolve_command_confirmation(command, source)
-                async with discord_command_lock:
-                    last_command_response = None
-                    last_response_attachment = None
-                    if confirmation_note and command == original_command:
-                        set_command_response(confirmation_note)
-                    else:
-                        await route_command(command, source=source)
-                    response = last_command_response or "✅ Jarvis đã xử lý lệnh."
-                if not silent and classify_remote_command(command) != "sensitive":
-                    CORE.conversation.add(source, "assistant", response)
-                if not silent:
-                    speak_last_response()
-                payload = {
-                    "ok": True,
-                    "response": response,
-                    "attachment": last_response_attachment,
-                }
-            except Exception as error:
-                payload = {"ok": False, "response": f"Không thể xử lý lệnh: {error}"}
-            writer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-            await writer.drain()
-    finally:
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except (ConnectionError, OSError):
-            pass
+    return await COMMAND_SERVER.handle(sys.modules[__name__], reader, writer)
 
 
 async def start_ipc_server():
@@ -1178,9 +1175,7 @@ def choose_chrome_profile(command=""):
 # ==========================================================
 
 def _refresh_graphical_environment():
-    """Import the current desktop environment into an early-started service."""
-    if os.environ.get("DISPLAY"):
-        return True
+    """Refresh display credentials after a desktop session is replaced."""
     try:
         result = subprocess.run(
             ["systemctl", "--user", "show-environment"],
@@ -1193,7 +1188,7 @@ def _refresh_graphical_environment():
         return False
     if result.returncode != 0:
         return False
-    allowed = {"DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE"}
+    allowed = {"DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "XAUTHORITY"}
     for line in result.stdout.splitlines():
         name, separator, value = line.partition("=")
         if separator and name in allowed and value:
@@ -1265,12 +1260,50 @@ def _jarvis_chrome_ready():
         return False
 
 
-def ensure_jarvis_chrome(url="chrome://newtab/"):
-    """Start or reuse Jarvis' isolated Chrome profile without consent popups."""
+def _jarvis_chrome_is_headless():
+    pid = _jarvis_debug_port_owner_pid()
+    if pid is None or not _process_has_jarvis_chrome_args(pid):
+        return False
+    try:
+        # Chrome may rewrite /proc/cmdline into one space-separated argument.
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").split()
+    except OSError:
+        return False
+    return any(arg == b"--headless" or arg.startswith(b"--headless=") for arg in args)
+
+
+def ensure_jarvis_chrome(url="chrome://newtab/", *, background=False):
+    """Use headless Chrome for background reads; show windows only for opens."""
+    global mcp_page_topology_changed
     JARVIS_CHROME_DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     JARVIS_CHROME_DATA_DIR.chmod(0o700)
     if _jarvis_chrome_ready():
-        return url == "chrome://newtab/" or _ensure_jarvis_chrome_tab(url)
+        if background:
+            # Never focus or add tabs to a window the user is browsing.
+            if _jarvis_chrome_is_headless() and url != "chrome://newtab/":
+                site_key = _automation_site_key(url)
+                pages = _cdp_pages()
+                if pages is None:
+                    return False
+                matches = [page for page in pages if page.get("id")
+                           and _automation_site_key(page.get("url", "")) == site_key]
+                # Gmail redirects authuser URLs to /mail/u/N/. Reuse that tab
+                # instead of creating another copy on every background poll.
+                if matches:
+                    if len(matches) == 1 and site_key:
+                        managed_cdp_targets.setdefault(site_key, set()).add(matches[0]["id"])
+                    return True
+                return _ensure_jarvis_chrome_tab(url)
+            return True
+        if not _jarvis_chrome_is_headless():
+            return url == "chrome://newtab/" or _ensure_jarvis_chrome_tab(url)
+        # Chrome cannot change headless mode in place. Reuse its saved login
+        # after stopping the exact validated process; never share a live profile.
+        if not _terminate_jarvis_chrome() or _jarvis_chrome_ready():
+            return False
+        for targets in managed_cdp_targets.values():
+            targets.clear()
+        mcp_page_topology_changed = True
     args = [
         "google-chrome",
         "--ozone-platform=x11",
@@ -1280,9 +1313,10 @@ def ensure_jarvis_chrome(url="chrome://newtab/"):
         f"--user-data-dir={JARVIS_CHROME_DATA_DIR}",
         "--no-first-run",
         "--no-default-browser-check",
-        "--new-window",
-        url,
     ]
+    args.extend(["--headless=new", "--window-size=1280,900", "--mute-audio"]
+                if background else ["--new-window"])
+    args.append(url)
     subprocess.Popen(
         args,
         stdout=subprocess.DEVNULL,
@@ -1429,6 +1463,15 @@ def _ensure_jarvis_chrome_tab(url):
         # khôi phục ownership thay vì mở một tab trùng lặp.
         if site_key and not owned and len(site_pages) == 1:
             owned.add(site_pages[0]["id"])
+        elif site_key == "youtube" and not owned:
+            exact_pages = [
+                page for page in site_pages
+                if str(page.get("url", "")).rstrip("/") == target_url
+            ]
+            if len(exact_pages) == 1:
+                owned.add(exact_pages[0]["id"])
+            elif len(exact_pages) > 1:
+                return False
         owned_site_pages = [
             page for page in site_pages if page.get("id") in owned
         ]
@@ -1576,9 +1619,13 @@ def open_chrome(profile, url):
     # exits successfully, but wmctrl cannot see or own the new Wayland window.
     # Report the accepted open request without inventing close ownership.
     try:
-        return launch_process.wait(timeout=2) == 0
+        return launch_process.wait(timeout=0.2 if site_key == "github" else 2) == 0
     except subprocess.TimeoutExpired:
-        return False
+        # A slow page can still show the provisional title. Verify the exact
+        # app launched above, without granting permission to close it later.
+        return site_key == "github" and CHROME_WINDOWS.github_launch_visible(
+            profile, previous_window_ids, launch_process.pid
+        )
 
 
 # ==========================================================
@@ -1945,12 +1992,17 @@ async def extract_videos_from_page(session, page_id, limit=10):
             cards = document.querySelectorAll('ytd-playlist-video-renderer');
         } else {
             cards = document.querySelectorAll('ytd-rich-grid-media');
+            if (!cards.length) {
+                cards = document.querySelectorAll(
+                    'ytd-rich-item-renderer yt-lockup-view-model'
+                );
+            }
         }
 
         for (const card of cards) {
             try {
                 const a = card.querySelector(
-                    'a#video-title-link[href*="/watch"], a#video-title[href*="/watch"], a[href*="/watch?v="]'
+                    'h3 a[href*="/watch?v="], a#video-title-link[href*="/watch"], a#video-title[href*="/watch"], a[href*="/watch?v="]'
                 );
                 if (!a) continue;
                 const u = new URL(a.href, location.href);
@@ -1968,7 +2020,7 @@ async def extract_videos_from_page(session, page_id, limit=10):
                     if (value) target.searchParams.set(key, value);
                 }
                 const url = target.href;
-                const titleElement = card.querySelector('#video-title');
+                const titleElement = card.querySelector('#video-title, h3 a[href*="/watch?v="]');
                 const title = (
                     titleElement?.getAttribute('title') ||
                     titleElement?.textContent ||
@@ -2201,7 +2253,7 @@ def _mcp_browser_process_is_current(tracked_pid):
     )
 
 
-async def get_mcp_session():
+async def get_mcp_session(*, background_url=None):
     """Tạo MCP một lần và giữ session cho tới khi Jarvis thoát."""
     global mcp_stdio_context
     global mcp_session_context
@@ -2210,6 +2262,10 @@ async def get_mcp_session():
     global mcp_session_started_at
     global mcp_browser_pid
     global mcp_page_topology_changed
+
+    if background_url and _jarvis_chrome_ready() and _jarvis_chrome_is_headless():
+        if not ensure_jarvis_chrome(background_url, background=True):
+            raise RuntimeError("Không chuẩn bị được tab kiểm tra Gmail ẩn.")
 
     if mcp_session is not None:
         if (
@@ -2227,7 +2283,7 @@ async def get_mcp_session():
     print()
     print("Jarvis: Đang kết nối Chrome...")
 
-    if not ensure_jarvis_chrome():
+    if not ensure_jarvis_chrome(background_url or "chrome://newtab/", background=True):
         raise RuntimeError("Không khởi động được Chrome riêng của Jarvis.")
     browser_pid = _jarvis_debug_port_owner_pid()
     if browser_pid is None or not _process_has_jarvis_chrome_args(browser_pid):
@@ -2349,7 +2405,17 @@ async def _find_owned_mcp_pages(session, site_key):
 
 async def find_youtube_page(session):
     matches = await _find_owned_mcp_pages(session, "youtube")
-    return matches[0][0] if len(matches) == 1 else None
+    if len(matches) == 1:
+        return matches[0][0]
+    if youtube_page_id is not None:
+        cached = [page_id for page_id, _line in matches if page_id == youtube_page_id]
+        if len(cached) == 1:
+            return cached[0]
+    home_pages = [
+        page_id for page_id, line in matches
+        if extract_page_url(line).rstrip("/") == "https://www.youtube.com"
+    ]
+    return home_pages[0] if len(home_pages) == 1 else None
 
 
 async def find_soundcloud_page(session):
@@ -2421,10 +2487,18 @@ GMAIL_INBOX_SCRIPT = r'''() => {
 }'''
 
 
-async def read_gmail_inbox(limit=20, unread_only=False, bring_to_front=False, folder="inbox"):
+async def read_gmail_inbox(limit=20, unread_only=False, bring_to_front=False, folder="inbox", *, background=False):
     """Read visible Gmail rows without opening individual messages."""
-    session = await get_mcp_session()
+    session = (await get_mcp_session(background_url=configured_gmail_url())
+               if background else await get_mcp_session())
     page_id = await find_gmail_page(session)
+    if background:
+        # A newly started headless tab may still have an empty title/account.
+        for _attempt in range(4):
+            if page_id is not None:
+                break
+            await asyncio.sleep(1)
+            page_id = await find_gmail_page(session)
     if page_id is None:
         return {"ok": False, "reason": "not_open", "messages": []}
     selected = await session.call_tool(
@@ -3293,7 +3367,7 @@ async def open_video(number):
         session = await get_mcp_session()
         selected_url = selected_video.get("url")
 
-        if not selected_url:
+        if not youtube_video_id(selected_url):
             message = "❌ Video chưa có URL hợp lệ. Hãy dùng `làm mới YouTube`."
             print(f"Jarvis: {message}")
             set_command_response(message)
@@ -3319,6 +3393,14 @@ async def open_video(number):
                 "url": selected_url,
             },
         )
+        if not await verify_youtube_navigation(
+            sys.modules[__name__], session, youtube_page_id, selected_url
+        ):
+            set_command_response(
+                "⏳ Đã yêu cầu mở video nhưng chưa xác minh được video đã tải. "
+                "Hãy thử `youtube đang phát gì`."
+            )
+            return False
         message = f"▶️ Đã mở video: {selected_title}"
         print(f"Jarvis: {message}")
         set_command_response(message)
@@ -3367,7 +3449,7 @@ async def open_video_by_name(query):
         print(selected_video["title"])
 
         selected_url = selected_video.get("url")
-        if not selected_url:
+        if not youtube_video_id(selected_url):
             message = "❌ Video chưa có URL hợp lệ."
             print(f"Jarvis: {message}")
             set_command_response(message)
@@ -3381,6 +3463,14 @@ async def open_video_by_name(query):
                 "url": selected_url,
             },
         )
+        if not await verify_youtube_navigation(
+            sys.modules[__name__], session, current_page_id, selected_url
+        ):
+            set_command_response(
+                "⏳ Đã yêu cầu mở video nhưng chưa xác minh được video đã tải. "
+                "Hãy thử `youtube đang phát gì`."
+            )
+            return False
         message = f"▶️ Đã mở video: {selected_video['title']}"
         print(f"Jarvis: {message}")
         set_command_response(message)
@@ -4888,7 +4978,8 @@ def open_github(command):
 # ==========================================================
 
 def open_vscode():
-    previous_window_ids = FILE_WINDOWS.snapshot_ids()
+    _refresh_graphical_environment()
+    previous_window_ids = FILE_WINDOWS.snapshot_ids(native=True)
     if previous_window_ids is None:
         set_command_response("❌ Không thể xác minh danh sách cửa sổ; chưa mở VS Code.")
         return False
@@ -4905,7 +4996,7 @@ def open_vscode():
         return False
 
     tracked = FILE_WINDOWS.track_opened_window(
-        "vscode", previous_window_ids, allowed_classes={"code"}
+        "vscode", previous_window_ids, allowed_classes={"code", "code_code"}
     )
     rolled_back = False if tracked else FILE_WINDOWS.close_new_window(
         previous_window_ids, expected_pid=process.pid
@@ -4922,6 +5013,7 @@ def open_vscode():
 
 
 def open_system_monitor():
+    _refresh_graphical_environment()
     candidates = [
         ("gnome-system-monitor", {"gnome-system-monitor"}),
         ("missioncenter", {"missioncenter"}),
@@ -4930,7 +5022,7 @@ def open_system_monitor():
     for executable, allowed_classes in candidates:
         if not shutil.which(executable):
             continue
-        previous_ids = FILE_WINDOWS.snapshot_ids()
+        previous_ids = FILE_WINDOWS.snapshot_ids(native=True)
         if previous_ids is None:
             set_command_response(
                 "❌ Không thể xác minh danh sách cửa sổ; chưa mở System Monitor."
@@ -4975,7 +5067,8 @@ def close_system_monitor():
 # TERMINAL
 # ==========================================================
 
-def open_terminal():
+def open_terminal(*, command_argv=None, working_directory=None):
+    _refresh_graphical_environment()
     previous_window_ids = FILE_WINDOWS.snapshot_ids()
     if previous_window_ids is None:
         set_command_response("❌ Không thể xác minh danh sách cửa sổ; chưa mở Terminal.")
@@ -4994,12 +5087,16 @@ def open_terminal():
 
     for terminal, argv in terminals:
 
+        if command_argv:
+            argv = [*argv, "--", *command_argv]
+
         try:
 
             process = subprocess.Popen(
                 argv,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                **({"cwd": str(working_directory)} if working_directory else {}),
             )
 
             resolved = shutil.which(argv[0])
@@ -5035,9 +5132,94 @@ def open_terminal():
     return False
 
 
+CODEX_SESSION = CodexSession()
+
+
+def capture_codex_screenshot():
+    cleanup_codex_screenshots(DESKTOP.screenshot_dir)
+    path = DESKTOP.capture_screen()
+    if path is None:
+        return None
+    path = Path(path)
+    target = path.with_name('codex-' + path.name)
+    path.rename(target)
+    return target
+
+
+async def codex_screenshot_cleanup_loop():
+    while True:
+        try:
+            await asyncio.to_thread(cleanup_codex_screenshots, DESKTOP.screenshot_dir)
+        except OSError as error:
+            print(f'Jarvis: Chưa dọn được ảnh Codex: {error}', flush=True)
+        await asyncio.sleep(1800)
+
+
+def control_codex_terminal(action, value):
+    try:
+        if action == 'read':
+            content = CODEX_SESSION.read()
+            set_command_response('🖥️ Nội dung Terminal Codex:\n' + content,
+                                 attachment_path=capture_codex_screenshot(), spoken_message=False)
+        elif action == 'send':
+            CODEX_SESSION.send(value)
+            set_command_response('✅ Đã nhập yêu cầu vào Codex và nhấn Enter. Dùng `xem codex` để đọc tiến trình/kết quả.')
+        elif action == 'close':
+            CODEX_SESSION.close()
+            set_command_response('✅ Đã tắt phiên Codex do Jarvis mở.')
+        else:
+            CODEX_SESSION.key(value)
+            set_command_response('✅ Đã gửi phím tới Codex. Dùng `xem codex` để kiểm tra.')
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        set_command_response(f'❌ {error}')
+    return True
+
+
+def open_codex_terminal(prompt):
+    executable = shutil.which("codex")
+    if not executable:
+        candidate = Path.home() / ".local/bin/codex"
+        executable = str(candidate) if os.access(candidate, os.X_OK) else None
+    if not executable:
+        set_command_response("❌ Không tìm thấy Codex CLI trên máy Ubuntu.")
+        return True
+    directory = Path(os.getenv("JARVIS_CODEX_WORKDIR", str(Path(__file__).resolve().parent))).expanduser()
+    if not directory.is_dir():
+        set_command_response("❌ Thư mục làm việc Codex không tồn tại; kiểm tra JARVIS_CODEX_WORKDIR.")
+        return True
+    try:
+        created = CODEX_SESSION.start(executable, directory, prompt)
+        wake_screen()
+        attached = open_terminal(command_argv=CODEX_SESSION.attach_argv(),
+                                 working_directory=directory)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        set_command_response(f'❌ {error}')
+        return True
+    if attached:
+        time.sleep(1)
+        screenshot = capture_codex_screenshot()
+        set_command_response(
+            (f"✅ Đã mở phiên Codex tại {directory}. " if created else '✅ Đang dùng phiên Codex hiện có. ')
+            + ("Đã chuyển yêu cầu cho Codex. " if prompt else "")
+            + "Dùng `codex: <yêu cầu>` để nhập tiếp, `xem codex` để đọc kết quả, `tắt codex` để đóng. "
+            + ("Đã chụp màn hình hiện tại." if screenshot else 'Chưa chụp được màn hình desktop.'),
+            attachment_path=screenshot,
+        )
+    else:
+        set_command_response('ℹ️ Phiên Codex đã chạy nền, nhưng chưa mở được cửa sổ Terminal. Dùng `xem codex` để đọc và `nhập codex: <yêu cầu>` để điều khiển.')
+    return True
+
+
 # ==========================================================
 # FOLDER
 # ==========================================================
+
+def _path_launcher(path, snapshot):
+    # xdg-open may reuse a user's existing Nautilus window.
+    if isinstance(snapshot, NativeSnapshot) and path.is_dir() and shutil.which("nautilus"):
+        return ["nautilus", "--new-window", str(path.resolve())]
+    return ["xdg-open", str(path)]
+
 
 def open_folder(path, name):
     path = Path(path)
@@ -5049,7 +5231,8 @@ def open_folder(path, name):
         return False
 
     print(f"Jarvis: Đang mở {name}...")
-    previous_window_ids = FILE_WINDOWS.snapshot_ids()
+    _refresh_graphical_environment()
+    previous_window_ids = FILE_WINDOWS.snapshot_ids(native=True)
     if previous_window_ids is None:
         message = f"❌ Không thể xác minh danh sách cửa sổ; chưa mở {name}."
         print(f"Jarvis: {message}")
@@ -5057,7 +5240,7 @@ def open_folder(path, name):
         return False
     try:
         process = subprocess.Popen(
-            ["xdg-open", str(path)],
+            _path_launcher(path, previous_window_ids),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -5142,7 +5325,7 @@ def _terminate_jarvis_chrome():
         return False
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-        args = [part.decode(errors="replace") for part in raw.split(b"\0") if part]
+        args = [part.decode(errors="replace") for part in raw.replace(b"\0", b" ").split()]
     except OSError:
         return False
     required = {
@@ -5157,6 +5340,14 @@ def _terminate_jarvis_chrome():
         return False
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
+        try:
+            # A Chrome child can remain in /proc as a zombie until reaped.
+            # Treat its completed exit as stopped before launching its successor.
+            reaped_pid, _status = os.waitpid(pid, os.WNOHANG)
+            if reaped_pid == pid:
+                return True
+        except ChildProcessError:
+            pass
         if not Path(f"/proc/{pid}").exists():
             return True
         time.sleep(0.1)
@@ -5220,6 +5411,24 @@ async def close_all_managed_apps():
     """Deliberate override: close all GUI windows, including user-owned ones."""
     print("Jarvis: Đang đóng toàn bộ tab và ứng dụng GUI...")
     await close_mcp_session()
+    native_result = WINDOW_INVENTORY.close_all()
+    if native_result is not None:
+        success, closed, remaining_count = native_result
+        if success:
+            CHROME_WINDOWS.clear()
+            FILE_WINDOWS.last_windows = {
+                key: None for key in FILE_WINDOWS.last_windows
+            }
+            FILE_WINDOWS.path_windows.clear()
+        message = (
+            f"✅ Đã đóng {closed} cửa sổ ứng dụng cùng các tab bên trong; "
+            "Jarvis và Terminal được giữ lại."
+            if success else
+            f"⚠️ Đã đóng {closed} cửa sổ; còn {remaining_count} cửa sổ chưa đóng được."
+        )
+        print(f"Jarvis: {message}")
+        set_command_response(message)
+        return True
     hosting_window_ids = FILE_WINDOWS.window_ids_for_pid_ancestry(os.getpid())
     if hosting_window_ids is None:
         message = (
@@ -5230,7 +5439,13 @@ async def close_all_managed_apps():
         set_command_response(message)
         return True
     success, closed, remaining = FILE_WINDOWS.close_all_gui_windows(
-        preserved_class_components={"discord", "jarvis"},
+        preserved_class_components={
+            "jarvis", "terminal", "gnome-terminal",
+            "gnome-terminal-server", "xterm", "konsole", "kitty",
+            "alacritty", "tilix", "xfce4-terminal", "terminator",
+            "foot", "wezterm", "ghostty", "guake", "ptyxis",
+            "kgx", "gnome-console",
+        },
         preserved_window_ids=hosting_window_ids,
     )
     if success:
@@ -5241,13 +5456,238 @@ async def close_all_managed_apps():
         FILE_WINDOWS.path_windows.clear()
     message = (
         f"✅ Đã đóng {closed} cửa sổ GUI cùng toàn bộ tab bên trong; "
-        "Jarvis/Discord/TTS được giữ lại."
+        "Jarvis và Terminal được giữ lại."
         if success else
         f"⚠️ Đã đóng {closed} cửa sổ GUI nhưng còn {len(remaining)} cửa sổ chưa đóng được."
     )
     print(f"Jarvis: {message}")
     set_command_response(message)
     return True
+
+
+def list_open_windows():
+    """Show current app windows from GNOME, including user-opened windows."""
+    global last_window_results
+    windows = WINDOW_INVENTORY.list_windows()
+    if windows is None:
+        set_command_response("❌ Chưa kết nối được bộ theo dõi cửa sổ GNOME.")
+        return True
+    last_window_results = windows
+    if not windows:
+        set_command_response("ℹ️ Không có cửa sổ ứng dụng nào đang mở.")
+        return True
+    lines = ["🪟 **CỬA SỔ ĐANG MỞ**"]
+    for number, window in enumerate(windows, 1):
+        label = window["title"] or window["app_id"] or window["wm_class"]
+        protected = " · giữ lại" if is_protected_window(window) else ""
+        lines.append(f"{number}. {label[:100]}{protected}")
+    lines.append("Dùng `tắt cửa sổ <số>` hoặc `tắt cửa sổ 4, 5` để đóng theo danh sách này.")
+    set_command_response("\n".join(lines), spoken_message="Đã liệt kê cửa sổ đang mở.")
+    return True
+
+
+def close_listed_window(number):
+    if not 1 <= number <= len(last_window_results):
+        set_command_response("❌ Số cửa sổ không hợp lệ. Hãy dùng `liệt kê cửa sổ` trước.")
+        return True
+    identity = last_window_results[number - 1]
+    if is_protected_window(identity):
+        set_command_response(
+            f"ℹ️ Cửa sổ {number} là Jarvis hoặc Terminal đang chạy; Jarvis giữ lại cửa sổ này."
+        )
+        return True
+    success = WINDOW_INVENTORY.close_window(identity)
+    errors = {
+        "browser_unverified": "Không xác minh được tiến trình Chrome của cửa sổ này.",
+        "bridge_unavailable": "Chưa kết nối được bộ điều khiển cửa sổ GNOME.",
+        "window_changed": "Cửa sổ đã thay đổi so với danh sách; hãy liệt kê lại.",
+        "app_refused": "Ứng dụng không cho phép đóng cửa sổ này qua GNOME.",
+        "still_open": "GNOME đã nhận lệnh nhưng cửa sổ vẫn đang mở.",
+    }
+    set_command_response(
+        "✅ Đã đóng đúng cửa sổ đã chọn." if success else
+        f"❌ {errors.get(WINDOW_INVENTORY.last_close_error, 'Chưa đóng được cửa sổ này.')}"
+    )
+    return True
+
+
+WINDOW_NUMBER_WORDS = {
+    "mot": 1, "hai": 2, "ba": 3, "bon": 4, "tu": 4,
+    "nam": 5, "lam": 5, "sau": 6, "bay": 7, "tam": 8,
+    "chin": 9, "muoi": 10,
+}
+
+
+def parse_listed_window_numbers(command):
+    """Parse explicit numbered window commands before they reach local AI."""
+    plain = normalize_core_text(command).rstrip(".!? ")
+    match = re.fullmatch(r"(?:tat|dong|thoat) cua so(?: so| thu)? (.+)", plain)
+    if match is None:
+        return None
+    parts = re.split(r"\s*(?:,|\bva\b)\s*", match.group(1))
+    numbers = []
+    for part in parts:
+        part = re.sub(r"^(?:cua so )?(?:so |thu )?", "", part)
+        numbers.append(int(part) if part.isdecimal() else WINDOW_NUMBER_WORDS.get(part))
+    if not numbers or any(number is None for number in numbers):
+        return []
+    return list(dict.fromkeys(numbers))
+
+
+def close_listed_windows(numbers):
+    if not numbers or any(number < 1 or number > len(last_window_results)
+                          for number in numbers):
+        set_command_response("❌ Số cửa sổ không hợp lệ. Hãy dùng `liệt kê cửa sổ` trước.")
+        return True
+    if len(numbers) == 1:
+        return close_listed_window(numbers[0])
+    responses = []
+    for number in numbers:
+        close_listed_window(number)
+        responses.append(f"{number}. {last_command_response}")
+    set_command_response("\n".join(responses))
+    return True
+
+
+def list_open_tabs():
+    """List current Chrome tabs in every profile with the bridge installed."""
+    global last_tab_results
+    tabs, coverage = _open_tabs_snapshot()
+    if tabs is None:
+        last_tab_results = []
+        set_command_response(
+            "❌ Chưa đọc được tab nào. Chrome Jarvis chưa sẵn sàng và "
+            "chưa có Tab Bridge nào kết nối. Để xem tab Chrome Cá nhân/Học, "
+            "mở `chrome://extensions` trong từng profile và dùng Load unpacked "
+            f"cho `{BASE_DIR / 'packaging/chrome-tab-bridge'}`."
+        )
+        return True
+    last_tab_results = tabs
+    connected = coverage["connected"]
+    detected = coverage["detected"]
+    if not connected:
+        scope = (
+            "⚠️ Chỉ thấy tab Chrome Jarvis. Chrome Cá nhân/Học chưa kết nối "
+            "Tab Bridge; các tab trong đó chưa được liệt kê. "
+            "Hãy mở `chrome://extensions` trong từng profile và dùng "
+            f"Load unpacked cho `{BASE_DIR / 'packaging/chrome-tab-bridge'}`."
+        )
+    elif detected > connected:
+        scope = (
+            f"⚠️ Đọc được {connected}/{detected} kết nối Tab Bridge. "
+            "Một số tab trong Chrome khác có thể bị thiếu."
+        )
+    else:
+        scope = (
+            f"Nguồn: Chrome Jarvis và {connected} kết nối Tab Bridge. "
+            "Profile chưa cài tiện ích sẽ không xuất hiện."
+            if coverage["jarvis_available"] else
+            f"Nguồn: {connected} kết nối Tab Bridge. "
+            "Profile chưa cài tiện ích sẽ không xuất hiện."
+        )
+    if not tabs:
+        set_command_response(f"ℹ️ Không thấy tab trong các Chrome đã kết nối.\n{scope}")
+        return True
+    bridges = {path: number for number, path in enumerate(
+        sorted({tab["bridge"] for tab in tabs if tab["bridge"] != "jarvis-cdp"}), 1
+    )}
+    lines = ["🌐 **TAB TRONG CHROME ĐÃ KẾT NỐI**"]
+    for number, tab in enumerate(tabs, 1):
+        label = tab["title"] or tab["url"] or "Tab chưa có tên"
+        host = urlparse(tab["url"]).hostname or ""
+        source = "Jarvis Chrome" if tab["bridge"] == "jarvis-cdp" else f"Chrome kết nối {bridges[tab['bridge']]}"
+        lines.append(f"{number}. [{source}] {label[:90]}"
+                     + (f" · {host}" if host else ""))
+    lines.append("Dùng `tắt tab <số>` hoặc `tắt tab <tên>`.")
+    lines.append(scope)
+    set_command_response("\n".join(lines), spoken_message="Đã liệt kê các tab Chrome.")
+    return True
+
+
+def close_named_tab(query):
+    query = str(query).strip()
+    if query.isdecimal() and not last_tab_results:
+        set_command_response("❌ Hãy dùng `liệt kê tab` trước khi chọn tab theo số.")
+        return True
+    if query.isdecimal() and last_tab_results:
+        number = int(query)
+        if not 1 <= number <= len(last_tab_results):
+            set_command_response("❌ Số tab không hợp lệ. Hãy dùng `liệt kê tab` trước.")
+            return True
+        selected = last_tab_results[number - 1]
+    else:
+        tabs = _all_open_tabs()
+        if tabs is None:
+            set_command_response("❌ Chưa kết nối tiện ích Jarvis Tab Bridge trong Chrome.")
+            return True
+        needle = normalize_core_text(query)
+        matches = [tab for tab in tabs if needle and (
+            needle in normalize_core_text(tab["title"])
+            or needle in normalize_core_text(urlparse(tab["url"]).hostname or "")
+        )]
+        if len(matches) != 1:
+            set_command_response(
+                "❌ Không tìm thấy tab phù hợp." if not matches else
+                f"ℹ️ Có {len(matches)} tab phù hợp; hãy dùng `liệt kê tab` rồi chọn số."
+            )
+            return True
+        selected = matches[0]
+    success = (_close_jarvis_cdp_tab(selected) if selected["bridge"] == "jarvis-cdp"
+               else TAB_INVENTORY.close_tab(selected))
+    set_command_response(
+        "✅ Đã đóng đúng tab đã chọn." if success else
+        "❌ Tab đã thay đổi hoặc chưa xác minh được việc đóng; hãy liệt kê lại."
+    )
+    return True
+
+
+def _open_tabs_snapshot():
+    coverage = TAB_INVENTORY.snapshot()
+    tabs = list(coverage["tabs"]) if coverage["connected"] else None
+    coverage["jarvis_available"] = False
+    if _jarvis_chrome_ready():
+        pages = _cdp_pages()
+        if pages is not None:
+            coverage["jarvis_available"] = True
+            tabs = list(tabs or [])
+            tabs.extend({
+                "bridge": "jarvis-cdp", "id": page["id"],
+                "window_id": -1, "title": str(page.get("title", "")),
+                "url": str(page.get("url", "")),
+            } for page in pages if isinstance(page.get("id"), str)
+                        and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", page["id"]))
+    return tabs, coverage
+
+
+def _all_open_tabs():
+    return _open_tabs_snapshot()[0]
+
+
+def _close_jarvis_cdp_tab(tab):
+    target_id = tab["id"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", target_id):
+        return False
+    if not _jarvis_chrome_ready():
+        return False
+    pages = _cdp_pages()
+    if pages is None or not any(
+        page.get("id") == target_id and page.get("url", "") == tab["url"]
+        for page in pages
+    ):
+        return False
+    if not _jarvis_chrome_ready():
+        return False
+    try:
+        with urlopen(f"{JARVIS_CHROME_DEBUG_URL}/json/close/{target_id}", timeout=4):
+            pass
+    except OSError:
+        return False
+    for _attempt in range(20):
+        pages = _cdp_pages()
+        if pages is not None and all(page.get("id") != target_id for page in pages):
+            return True
+        time.sleep(0.1)
+    return False
 
 
 # ==========================================================
@@ -5355,6 +5795,7 @@ def open_filesystem_path(path):
     """Mở file/thư mục bằng ứng dụng mặc định; chỉ cho phép đường dẫn trong /home."""
     path = Path(path).expanduser()
 
+    _refresh_graphical_environment()
     try:
         resolved = path.resolve()
         root = FILE_SEARCH_ROOT.resolve()
@@ -5377,14 +5818,14 @@ def open_filesystem_path(path):
         return False
 
     try:
-        previous_window_ids = FILE_WINDOWS.snapshot_ids()
+        previous_window_ids = FILE_WINDOWS.snapshot_ids(native=True)
         if previous_window_ids is None:
             message = f"❌ Không thể xác minh danh sách cửa sổ; chưa mở {resolved.name}."
             print(f"Jarvis: {message}")
             set_command_response(message)
             return False
         process = subprocess.Popen(
-            ["xdg-open", str(resolved)],
+            _path_launcher(resolved, previous_window_ids),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -5649,7 +6090,7 @@ def set_command_response(message, *, spoken_message=None, attachment_path=None):
 
 
 def safe_response_attachment():
-    """Return only a private screenshot created inside Jarvis' data folder."""
+    """Return only managed screenshots, never arbitrary file paths."""
     if not last_response_attachment:
         return None
     try:
@@ -6922,6 +7363,13 @@ def save_gmail_state(state):
     temporary.replace(GMAIL_STATE_PATH)
 
 
+async def recover_esp_alarm():
+    client = discord_client
+    if client and client.user:
+        await wake_alarm.recover(await get_discord_notification_channel(), client.user.id,
+                                 _env_int("DISCORD_USER_ID"), _env_int("DISCORD_CHANNEL_ID"))
+
+
 async def get_discord_notification_channel():
     if discord_client is None or discord_client.is_closed() or not discord_client.is_ready():
         return None
@@ -6941,7 +7389,7 @@ async def get_discord_notification_channel():
 
 async def check_gmail_for_notifications():
     """Poll Gmail once; establish a quiet baseline, then notify only new unread rows."""
-    result = await read_gmail_inbox(limit=30, unread_only=True, bring_to_front=False)
+    result = await read_gmail_inbox(limit=30, unread_only=True, bring_to_front=False, background=True)
     if not result["ok"]:
         return {"status": result["reason"], "new_count": 0}
     messages = result["messages"]
@@ -7111,8 +7559,28 @@ def send_reliable_wake_on_lan(*, bursts=5, interval=1.0):
     return total
 
 
-def shutdown_remote_pc(user=None, host=None, *, attempts=3, retry_delay=2.0):
-    """Shut down the configured Windows PC over non-interactive SSH."""
+def _remote_pc_ssh_error_kind(stderr, *, timed_out=False):
+    """Classify SSH failures without exposing the configured host or user."""
+    detail = str(stderr or "").casefold()
+    if timed_out or any(marker in detail for marker in (
+        "connection timed out", "no route to host", "connection refused",
+        "network is unreachable", "could not resolve hostname",
+    )):
+        return "unreachable"
+    if any(marker in detail for marker in (
+        "permission denied", "no supported authentication methods available",
+        "too many authentication failures",
+    )):
+        return "authentication"
+    if any(marker in detail for marker in (
+        "host key verification failed", "remote host identification has changed",
+    )):
+        return "host_key"
+    return "other"
+
+
+def shutdown_remote_pc(user=None, host=None, *, attempts=8, retry_delay=5.0, discord_pair=False):
+    """Wake an unreachable configured Windows PC, then shut it down over SSH."""
     target_user = str(user or PC_SSH_USER).strip()
     target_host = str(host or PC_SSH_HOST).strip()
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", target_user):
@@ -7120,7 +7588,10 @@ def shutdown_remote_pc(user=None, host=None, *, attempts=3, retry_delay=2.0):
     if not re.fullmatch(r"[A-Za-z0-9.-]+", target_host):
         raise ValueError("PC_SSH_HOST chưa được cấu hình hợp lệ")
     total_attempts = max(1, int(attempts))
+    last_kind = "other"
+    wake_sent = False
     for attempt in range(total_attempts):
+        timed_out = False
         try:
             result = subprocess.run(
                 [
@@ -7129,7 +7600,8 @@ def shutdown_remote_pc(user=None, host=None, *, attempts=3, retry_delay=2.0):
                     "-o", "ConnectTimeout=10",
                     "-o", "ConnectionAttempts=1",
                     f"{target_user}@{target_host}",
-                    "shutdown /s /t 0",
+                    ("shutdown /s /t 0 /c Jarvis-Discord-local-action"
+                     if discord_pair else "shutdown /s /t 0"),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
@@ -7141,14 +7613,42 @@ def shutdown_remote_pc(user=None, host=None, *, attempts=3, retry_delay=2.0):
             raise OSError("không tìm thấy chương trình ssh") from error
         except subprocess.TimeoutExpired:
             result = None
+            timed_out = True
         if result is not None and result.returncode == 0:
             return True
+        last_kind = _remote_pc_ssh_error_kind(
+            "" if result is None else result.stderr,
+            timed_out=timed_out,
+        )
+        if last_kind == "unreachable" and not discord_pair and not wake_sent and WOL_PC_MAC:
+            try:
+                send_reliable_wake_on_lan()
+            except (OSError, ValueError):
+                pass
+            wake_sent = True
+        elif last_kind in {"authentication", "host_key"}:
+            break
         if attempt + 1 < total_attempts:
             time.sleep(max(0.0, float(retry_delay)))
-    raise OSError(
-        "SSH thất bại sau nhiều lần thử; hãy kiểm tra PC đang bật, "
-        "OpenSSH Server, SSH key và known_hosts"
-    )
+    messages = {
+        "unreachable": (
+            "không kết nối được tới PC; Jarvis đã thử Wake-on-LAN nhưng "
+            "PC hoặc OpenSSH Server vẫn chưa sẵn sàng"
+        ),
+        "authentication": (
+            "xác thực SSH thất bại; hãy kiểm tra PC_SSH_USER và SSH key"
+        ),
+        "host_key": (
+            "SSH host key không khớp; hãy xác minh PC rồi cập nhật known_hosts"
+        ),
+        "other": (
+            "lệnh shutdown qua SSH bị từ chối; hãy kiểm tra OpenSSH Server "
+            "và quyền chạy shutdown"
+        ),
+    }
+    if discord_pair and last_kind == "unreachable":
+        raise OSError("không kết nối được tới Windows")
+    raise OSError(messages[last_kind])
 
 
 def parse_remote_pc_volume_command(command):
@@ -8342,9 +8842,72 @@ async def _activate_semantic_browser_control(context, target_id):
 
 
 async def route_command(command, *, allow_local_ai=True, source="terminal"):
+    return await COMMAND_EXECUTOR.execute(
+        sys.modules[__name__], command.strip(), source=source, allow_local_ai=allow_local_ai
+    )
+
+
+async def _route_single_command(command, *, allow_local_ai=True, source="terminal"):
     command = command.strip()
+    codex_control = parse_codex_control(command)
+    if codex_control is not None:
+        return await asyncio.to_thread(control_codex_terminal, *codex_control)
+    codex_prompt = parse_codex_request(command)
+    if codex_prompt is not None:
+        return await asyncio.to_thread(open_codex_terminal, codex_prompt)
+    if is_discussion(command):
+        if allow_local_ai:
+            return await run_ai(sys.modules[__name__], command, source=source, read_only=True)
+        set_command_response("Mình chưa thực hiện thao tác nào. Bạn có thể nói rõ yêu cầu khi muốn làm.")
+        return True
+    daily_action = windows_daily_doc.parse_command(command)
+    if daily_action:
+        try:
+            result = await asyncio.to_thread(
+                windows_daily_doc.control, daily_action, PC_SSH_USER, PC_SSH_HOST
+            )
+        except (ValueError, OSError, subprocess.SubprocessError):
+            result = "Không điều khiển được lịch tài liệu. Hãy kiểm tra PC Windows đã đăng nhập và kết nối mạng."
+        set_command_response(result)
+        print(f"Jarvis: {result}")
+        return True
+    remote_playback = parse_pc_youtube_command(command)
+    if remote_playback is not None:
+        try:
+            await asyncio.to_thread(
+                control_pc_youtube, remote_playback, PC_SSH_USER, PC_SSH_HOST
+            )
+            action = "phát tiếp" if remote_playback else "tạm dừng"
+            set_command_response(f"✅ Đã {action} video YouTube trên PC (đã xác minh).")
+        except (OSError, ValueError) as error:
+            set_command_response(f"❌ Chưa thể điều khiển YouTube trên PC: {error}.")
+        print(f"Jarvis: {last_command_response}")
+        return True
+
+    if handle_digest_command(sys.modules[__name__], command):
+        return True
+    plain_window_command = normalize_core_text(command)
+    if plain_window_command in {
+        "liet ke cua so", "danh sach cua so", "cac cua so dang mo",
+        "liet ke ung dung", "ung dung dang mo",
+    }:
+        return list_open_windows()
+    if plain_window_command in {
+        "liet ke tab", "danh sach tab", "cac tab dang mo",
+    }:
+        return list_open_tabs()
+    tab_close = re.fullmatch(
+        r"(?:tat|dong|thoat) tab (.+)", plain_window_command
+    )
+    if tab_close:
+        return close_named_tab(command.split(None, 2)[-1])
+    window_numbers = parse_listed_window_numbers(plain_window_command)
+    if window_numbers is not None:
+        return close_listed_windows(window_numbers)
 
     if normalize_core_text(command) in SUGGESTION_AFFIRMATIONS:
+        if allow_local_ai and normalize_core_text(command) != "xac nhan":
+            return await run_ai(sys.modules[__name__], command, source=source, read_only=True)
         set_command_response(
             "ℹ️ Không có lệnh nào đang chờ xác nhận bằng chữ. "
             "Với gửi Zalo hoặc lệnh nguy hiểm, hãy dùng nút xác nhận trên Discord."
@@ -8614,7 +9177,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
         "tat cam bien am thanh", "tam dung giong noi", "tam dung cam bien",
     }:
         if voice_trigger_engine is None:
-            set_command_response("ℹ️ Cảm biến giọng nói chưa hoạt động.")
+            set_command_response(voice_unavailable_message())
         else:
             voice_trigger_engine.pause()
             set_command_response(
@@ -8629,7 +9192,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
         "bat cam bien am thanh", "tiep tuc giong noi", "tiep tuc cam bien",
     }:
         if voice_trigger_engine is None:
-            set_command_response("ℹ️ Cảm biến giọng nói chưa hoạt động.")
+            set_command_response(voice_unavailable_message())
         else:
             voice_trigger_engine.resume()
             set_command_response("🎙️ Đã bật lại cảm biến vỗ tay và giọng nói.")
@@ -8658,8 +9221,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
             "👏 Cảm biến INMP441 đang bật và nhận hai tiếng vỗ; chức năng nhận "
             "lệnh giọng nói đang tắt."
             if ready else
-            "ℹ️ Cảm biến âm thanh chưa hoạt động. Hãy kiểm tra model, microphone "
-            "và cấu hình VOICE_TRIGGER_ENABLED."
+            voice_unavailable_message()
         )
         set_command_response(message)
         print(f"Jarvis: {message}")
@@ -8776,7 +9338,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
     if handle_chrome_shortcut_close(command):
         return True
 
-    if handle_chrome_shortcut(command):
+    if await asyncio.to_thread(handle_chrome_shortcut, command):
         plain_open = normalize_core_text(command)
         match = re.fullmatch(
             r"(?:mo|vao)(?:\s+tab)?\s+(zalo web|zalo|gmail|mail)",
@@ -8956,8 +9518,8 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
 
 
     # ------------------------------------------------------
-    # TẮT TẤT CẢ ỨNG DỤNG JARVIS QUẢN LÝ
-    # Giữ Terminal/Jarvis/TTS/Discord để Jarvis không tự giết chính mình.
+    # TẮT TẤT CẢ ỨNG DỤNG GUI, KỂ CẢ TAB TRÌNH DUYỆT
+    # Giữ mọi Terminal/Jarvis/TTS/Discord để Jarvis không tự giết chính mình.
     # ------------------------------------------------------
 
     if command_lower in {
@@ -9022,6 +9584,8 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
     # ------------------------------------------------------
 
     if command_lower in {
+        "tắt visual studio code", "tat visual studio code",
+        "đóng visual studio code", "dong visual studio code",
         "tắt vscode",
         "tat vscode",
         "đóng vscode",
@@ -9037,7 +9601,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
         "thoát vs code",
         "thoat vs code",
     }:
-        close_vscode()
+        await asyncio.to_thread(close_vscode)
         return True
 
 
@@ -9155,7 +9719,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
         )
     ):
 
-        open_github(command)
+        await asyncio.to_thread(open_github, command)
 
         return True
 
@@ -9168,7 +9732,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
         "system monitor", "mở system monitor", "mo system monitor",
         "mở trình giám sát hệ thống", "mo trinh giam sat he thong",
     }:
-        open_system_monitor()
+        await asyncio.to_thread(open_system_monitor)
         return True
 
     if command_lower in {
@@ -9192,9 +9756,10 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
         "mo vs code",
     }
 
-    if command_lower in vscode_commands:
-
-        open_vscode()
+    if command_lower in vscode_commands or plain_window_command in {
+        "mo visual studio code", "visual studio code",
+    }:
+        await asyncio.to_thread(open_vscode)
 
         return True
 
@@ -9231,7 +9796,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
         "mo download",
     }:
 
-        open_downloads()
+        await asyncio.to_thread(open_downloads)
 
         return True
 
@@ -9249,7 +9814,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
         "mo document",
     }:
 
-        open_documents()
+        await asyncio.to_thread(open_documents)
 
         return True
 
@@ -9267,7 +9832,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
         "mo picture",
     }:
 
-        open_pictures()
+        await asyncio.to_thread(open_pictures)
 
         return True
 
@@ -9284,7 +9849,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
         "mo thu muc home",
     }:
 
-        open_home()
+        await asyncio.to_thread(open_home)
 
         return True
 
@@ -9410,7 +9975,7 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
     # Chỉ gợi ý sau khi toàn bộ lệnh chính xác đã được thử. Nếu đặt phần này
     # sớm hơn, lệnh đúng như "mở youtube cá nhân" sẽ bị hỏi lại thay vì chạy.
     read_only_ai_request = _is_read_only_ai_request(command)
-    known_suggestion = None if read_only_ai_request else _suggest_known_command(command)
+    known_suggestion = None if (read_only_ai_request or not is_action_request(command)) else _suggest_known_command(command)
     if known_suggestion:
         match = re.search(r"`([^`]+)`", known_suggestion)
         _remember_command_suggestion(source, match.group(1) if match else None)
@@ -9432,61 +9997,9 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
         set_command_response(message)
         return True
 
-    print(f"Jarvis: AI local ({CORE.local_ai.model}) đang phân tích...")
-    ai_started_at = time.monotonic()
-    try:
-        if read_only_ai_request:
-            decision = {"action": "chat", "args": {}, "reply": ""}
-        else:
-            decision = await asyncio.wait_for(
-                asyncio.to_thread(CORE.local_ai.decide, command, defer_chat=True),
-                timeout=45,
-            )
-    except asyncio.TimeoutError:
-        local_answer = "⏳ AI định tuyến quá lâu. Hãy thử lại sau."
-    except RuntimeError as error:
-        local_answer = (
-            f"❌ {error} "
-            "Hãy kiểm tra dịch vụ Ollama bằng lệnh `ollama list`."
-        )
-    else:
-        routed_command = _command_from_local_ai_decision(decision, command)
-        if routed_command:
-            print(f"Jarvis: AI hiểu lệnh là: {routed_command}")
-            return await route_command(
-                routed_command, allow_local_ai=False, source=source
-            )
-        suggestion = _suggest_local_ai_command(decision)
-        router_reply = str(decision.get("reply") or "").strip()
-        if suggestion or router_reply.lower().startswith("có phải"):
-            local_answer = suggestion or router_reply
-        else:
-            history = CORE.conversation.recent_for_source(source, limit=9)
-            # IPC, Discord and Terminal add the current user message before routing.
-            # Avoid repeating it in the model's context.
-            if (history and history[-1]["role"] == "user"
-                    and normalize_core_text(history[-1]["content"]).rstrip("?!.,;:")
-                    == normalize_core_text(command).rstrip("?!.,;:")):
-                history = history[:-1]
-            try:
-                remaining = max(1, 110 - (time.monotonic() - ai_started_at))
-                local_answer, _trace = await asyncio.wait_for(
-                    asyncio.to_thread(CORE.agent.answer, command, history),
-                    timeout=remaining,
-                )
-            except asyncio.TimeoutError:
-                local_answer = "⏳ AI xử lý quá lâu. Hãy thử yêu cầu ngắn hơn."
-            except RuntimeError as error:
-                local_answer = router_reply or f"❌ {error}"
-    print(f"Jarvis: {local_answer}")
-    suggestion_match = re.search(
-        r"Có phải bạn muốn(?: dùng lệnh)? `([^`]+)`\?", local_answer
+    return await run_ai(
+        sys.modules[__name__], command, source=source, read_only=read_only_ai_request or not is_action_request(command)
     )
-    if suggestion_match:
-        _remember_command_suggestion(source, suggestion_match.group(1))
-    set_command_response(local_answer)
-
-    return True
 
 
 # ==========================================================
@@ -9501,6 +10014,8 @@ def _env_int(name):
         return int(value)
     except ValueError:
         return None
+
+
 
 
 class DiscordHelpCommandView(discord.ui.View):
@@ -9642,17 +10157,22 @@ class DiscordDangerConfirmationView(discord.ui.View):
             content=f"✅ Đã xác nhận: `{self.command}`\nJarvis đang thực hiện…",
             view=self,
         )
-        global last_command_response
+        global last_command_response, last_response_attachment
         try:
             async with discord_command_lock:
                 last_command_response = None
+                last_response_attachment = None
                 await route_command(self.command, source="discord")
                 response = redact_sensitive(
                     last_command_response or "✅ Jarvis đã xử lý lệnh."
                 )
+                attachment = safe_response_attachment()
             CORE.conversation.add("discord", "user", self.command)
             CORE.conversation.add("discord", "assistant", response)
-            await interaction.followup.send(response[:1900], ephemeral=True)
+            if attachment:
+                await interaction.followup.send(response[:1900], file=discord.File(attachment), ephemeral=True)
+            else:
+                await interaction.followup.send(response[:1900], ephemeral=True)
         except Exception as error:
             CORE.security.audit(
                 "discord", self.command, "confirm", "error",
@@ -9680,7 +10200,9 @@ class DiscordDangerConfirmationView(discord.ui.View):
 
 def _discord_command_needs_profile(command):
     """Tránh Jarvis chờ input() trên Terminal khi lệnh đến từ Discord."""
-    command_lower = command.strip().lower()
+    command_lower = normalize_request(command).lower()
+    if normalize_core_text(command_lower).startswith(("tim file ", "tim tai lieu ", "tim thu muc ")):
+        return False
 
     # YouTube luôn dùng Chrome automation riêng của Jarvis. Cả lệnh mở và
     # tìm kiếm đều không còn cần chọn profile Học/Cá nhân.
@@ -9841,6 +10363,41 @@ async def handle_discord_voice_channel_command(
     return True
 
 
+def discord_pair_action(raw, command, author, channel, owner_id, channel_id):
+    if author != owner_id or channel != channel_id or not channel_id or command != raw:
+        return None
+    return {
+        "tắt pc": "suspend", "tat pc": "suspend",
+        "tắt pc, ubuntu": "poweroff", "tat pc, ubuntu": "poweroff",
+    }.get(raw.casefold())
+
+
+async def discord_shutdown_pair(message, action):
+    # Do not wake a powered-off PC on a failed shutdown attempt.
+    try:
+        await asyncio.to_thread(shutdown_remote_pc, attempts=1, discord_pair=True)
+    except (OSError, ValueError) as error:
+        await message.reply(f"Không xác nhận được lệnh tắt Windows ({error}). Ubuntu vẫn chạy.",
+                            mention_author=False)
+        return
+    if action == "poweroff":
+        args = ["/usr/bin/sudo", "-n", "/usr/bin/systemctl",
+                "--check-inhibitors=no", "--no-block", "poweroff"]
+        note = "Ubuntu sẽ tắt hẳn."
+    else:
+        args = ["/usr/bin/systemctl", "--no-block", "suspend"]
+        note = "Ubuntu sẽ ngủ sâu. Nhắn `bật` để ESP32 đánh thức hai máy."
+    try:
+        await asyncio.wait_for(message.reply(
+            "Đã gửi lệnh tắt Windows. " + note, mention_author=False), timeout=3)
+    except Exception as error:
+        print("Jarvis: Discord power reply failed", type(error).__name__)
+    try:
+        await asyncio.to_thread(subprocess.run, args, check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        await message.reply("Ubuntu từ chối yêu cầu nguồn và vẫn đang chạy.", mention_author=False)
+
+
 async def start_discord_bot():
     """Chạy Discord bot song song với giao diện Terminal của Jarvis."""
     global discord_client, discord_notification_channel_id
@@ -9848,7 +10405,10 @@ async def start_discord_bot():
     token = os.getenv("DISCORD_TOKEN", "").strip()
     owner_id = _env_int("DISCORD_USER_ID")
     channel_id = _env_int("DISCORD_CHANNEL_ID")
-    voice_channel_id = _env_int("DISCORD_VOICE_CHANNEL_ID")
+    voice_enabled = os.getenv("DISCORD_VOICE_ENABLED", "1").strip().lower() not in {
+        "0", "false", "no", "off",
+    }
+    voice_channel_id = _env_int("DISCORD_VOICE_CHANNEL_ID") if voice_enabled else None
 
     if not token:
         print("Jarvis: Discord chưa chạy vì thiếu DISCORD_TOKEN trong .env.")
@@ -9869,7 +10429,12 @@ async def start_discord_bot():
     discord_client = client
 
     @client.event
+    async def on_resumed():
+        asyncio.create_task(recover_esp_alarm())
+
+    @client.event
     async def on_ready():
+        asyncio.create_task(recover_esp_alarm())
         print()
         print(f"Jarvis: Discord đã kết nối: {client.user}", flush=True)
         print(
@@ -9924,6 +10489,7 @@ async def start_discord_bot():
     async def on_message(message):
         global discord_notification_channel_id
         if message.author.bot:
+            wake_alarm.accept(message, client.user.id, channel_id)
             return
 
         if message.author.id != owner_id:
@@ -9962,10 +10528,23 @@ async def start_discord_bot():
 
         command = raw_command
 
+        # The independently powered ESP32 reads this command directly from Discord.
+        if esp_command(command):
+            return
+        if command.casefold() in ALARM_STOP and message.channel.id == channel_id:
+            stopped = await wake_alarm.stop()
+            await message.reply("Đã tắt báo thức." if stopped else "Không có báo thức đang phát.",
+                                mention_author=False)
+            return
+
         if message.attachments and await _handle_discord_marked_screenshot(message):
             return
 
-        if message.attachments and await handle_discord_chat_voice_message(message):
+        if not voice_enabled and is_voice_control:
+            await message.reply("Điều khiển giọng nói đang tắt. Bạn có thể gõ lệnh tại đây.",
+                                mention_author=False)
+            return
+        if voice_enabled and message.attachments and await handle_discord_chat_voice_message(message):
             return
 
         if not command:
@@ -10050,17 +10629,22 @@ async def start_discord_bot():
                 mention_author=False,
             )
             return
-        if risk == "confirm":
-            if not settings["dangerous_enabled"]:
-                CORE.security.audit(
-                    "discord", command, risk, "dangerous_locked",
-                    message.author.id, message.channel.id,
-                )
-                await message.reply(
-                    "🔒 Lệnh nguy hiểm từ xa đang bị tắt trong ứng dụng Ubuntu.",
-                    mention_author=False,
-                )
-                return
+        if risk == "confirm" and not settings["dangerous_enabled"]:
+            CORE.security.audit(
+                "discord", command, risk, "dangerous_locked",
+                message.author.id, message.channel.id,
+            )
+            await message.reply(
+                "🔒 Lệnh nguy hiểm từ xa đang bị tắt trong ứng dụng Ubuntu.",
+                mention_author=False,
+            )
+            return
+
+        # Only a direct text command from the configured owner can skip confirmation.
+        direct_pc_shutdown = discord_pair_action(
+            raw_command, command, message.author.id, message.channel.id, owner_id, channel_id
+        )
+        if risk == "confirm" and not direct_pc_shutdown:
             CORE.security.audit(
                 "discord", command, risk, "pending_confirmation",
                 message.author.id, message.channel.id,
@@ -10084,9 +10668,18 @@ async def start_discord_bot():
         )
         CORE.conversation.add("discord", "user", command)
 
+        if direct_pc_shutdown:
+            await discord_shutdown_pair(message, direct_pc_shutdown)
+            return
+
+        if normalize_core_text(command) in {"bye", "tam biet"}:
+            response_text = "Ừ, hẹn bạn sau nhé."
+            CORE.conversation.add("discord", "assistant", response_text)
+            await message.reply(response_text, mention_author=False)
+            return
+
         if command.lower() in {
-            "thoát", "thoat", "exit", "quit", "bye",
-            "tạm biệt", "tam biet",
+            "thoát", "thoat", "exit", "quit",
         }:
             response_text = "Lệnh thoát từ Discord bị khóa. Hãy thoát Jarvis trực tiếp trên Ubuntu."
             CORE.conversation.add("discord", "assistant", response_text)
@@ -10098,8 +10691,7 @@ async def start_discord_bot():
 
         if _discord_command_needs_profile(command):
             response_text = (
-                "Lệnh này cần chỉ rõ Chrome profile. Ví dụ: "
-                "`mở youtube cá nhân` hoặc `mở youtube học`."
+                "Bạn muốn dùng Chrome học hay Chrome cá nhân cho yêu cầu này?"
             )
             CORE.conversation.add("discord", "assistant", response_text)
             await message.reply(
@@ -10108,10 +10700,8 @@ async def start_discord_bot():
             )
             return
 
-        await message.reply(
-            f"Đã nhận: `{command}`",
-            mention_author=False,
-        )
+        if is_action_request(command):
+            await message.reply(f"Đã nhận: `{command}`", mention_author=False)
 
         # Sleep sâu làm mạng/Jarvis tạm dừng, nên Discord phải xác nhận trước.
         if is_deep_sleep_command(command):
@@ -10144,22 +10734,22 @@ async def start_discord_bot():
 
         try:
             global last_command_response, last_response_attachment
-            last_command_response = None
-            last_response_attachment = None
+            async with message.channel.typing():
+                async with discord_command_lock:
+                    last_command_response = None
+                    last_response_attachment = None
+                    await route_command(command, source="discord")
+                    speak_last_response()
+                    response_text = redact_sensitive(last_command_response or "")
+                    attachment = safe_response_attachment()
 
-            async with discord_command_lock:
-                await route_command(command, source="discord")
-
-            speak_last_response()
-
-            if last_command_response:
+            if response_text:
                 # Discord giới hạn một message khoảng 2000 ký tự. Bản tổng hợp
                 # Zalo có thể dài vì gồm tới 20 nhóm, nên chia theo dòng thay vì cắt mất.
-                response_text = redact_sensitive(last_command_response)
                 if risk != "sensitive":
                     CORE.conversation.add("discord", "assistant", response_text)
                 response_view = None
-                if last_command_response.startswith("🧰 **JARVIS CÓ THỂ"):
+                if response_text.startswith("🧰 **JARVIS CÓ THỂ"):
                     response_view = DiscordHelpCategoryView(owner_id)
                 else:
                     help_match = re.match(
@@ -10183,7 +10773,6 @@ async def start_discord_bot():
                         split_at = 1900
                     chunks.append(remaining[:split_at].rstrip())
                     remaining = remaining[split_at:].lstrip()
-                attachment = safe_response_attachment()
                 reply_file = discord.File(str(attachment)) if attachment else None
                 await message.reply(
                     chunks[0], mention_author=False, view=response_view,
@@ -10326,21 +10915,30 @@ async def main():
         print("Jarvis: Đang chạy nền bằng systemd. Terminal input đã tắt.")
         print("Jarvis: Discord vẫn tiếp tục nhận lệnh.")
 
+    from jarvis_core.resume import watch_resume
+    async def resume_channel():
+        channel = await get_discord_notification_channel()
+        if channel:
+            asyncio.create_task(recover_esp_alarm())
+        return channel
+    unlock_task = asyncio.create_task(wake_alarm.watch_unlock())
+    resume_task = asyncio.create_task(watch_resume(send_wake_on_lan, resume_channel))
     discord_task = asyncio.create_task(supervise_discord_bot())
     reminder_task = asyncio.create_task(reminder_dispatch_loop())
     gmail_task = asyncio.create_task(gmail_monitor_loop())
+    gmail_digest_task = asyncio.create_task(digest_loop(sys.modules[__name__]))
+    codex_cleanup_task = asyncio.create_task(codex_screenshot_cleanup_loop())
 
     async def warm_local_ai():
-        try:
-            await asyncio.to_thread(CORE.local_ai.warmup)
-            print(
-                f"Jarvis: AI local {CORE.local_ai.model} đã nạp sẵn.",
-                flush=True,
-            )
-        except RuntimeError as error:
-            # Ollama is optional for deterministic commands. A failed warm-up
-            # must not stop IPC, ESP32 control, or the desktop application.
-            print(f"Jarvis: AI local chưa nạp sẵn: {error}", flush=True)
+        for delay in (0, 5, 15):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                await asyncio.to_thread(CORE.local_ai.warmup)
+                print(f"Jarvis: AI local {CORE.local_ai.model} đã nạp sẵn.", flush=True)
+                return
+            except RuntimeError as error:
+                print(f"Jarvis: AI local chưa nạp sẵn: {error}", flush=True)
 
     local_ai_warmup_task = asyncio.create_task(warm_local_ai())
     voice_task = None
@@ -10444,6 +11042,10 @@ async def main():
     finally:
         if voice_trigger_engine is not None:
             voice_trigger_engine.stop()
+        await wake_alarm.stop()
+        unlock_task.cancel()
+        resume_task.cancel()
+        await asyncio.gather(unlock_task, resume_task, return_exceptions=True)
         await stop_ipc_server()
         await stop_discord_bot()
 
@@ -10453,6 +11055,9 @@ async def main():
             reminder_task.cancel()
         if not gmail_task.done():
             gmail_task.cancel()
+        if not gmail_digest_task.done():
+            gmail_digest_task.cancel()
+        codex_cleanup_task.cancel()
         if not local_ai_warmup_task.done():
             local_ai_warmup_task.cancel()
         if voice_task is not None and not voice_task.done():
@@ -10468,6 +11073,14 @@ async def main():
             pass
         try:
             await gmail_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await gmail_digest_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await codex_cleanup_task
         except asyncio.CancelledError:
             pass
         try:

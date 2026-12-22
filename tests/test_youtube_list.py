@@ -35,8 +35,9 @@ class YouTubeListTests(unittest.IsolatedAsyncioTestCase):
         script = evaluate.await_args.args[2]
         self.assertIn("ytd-search ytd-video-renderer", script)
         self.assertIn("ytd-rich-grid-media", script)
+        self.assertIn("ytd-rich-item-renderer yt-lockup-view-model", script)
         self.assertIn("ytd-playlist-panel-video-renderer", script)
-        self.assertIn("card.querySelector('#video-title')", script)
+        self.assertIn("#video-title, h3 a", script)
         self.assertNotIn("document.querySelectorAll('a[href", script)
 
 

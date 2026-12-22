@@ -3,3 +3,4 @@ discord-ext-voice-recv @ git+https://github.com/imayhaveborkedit/discord-ext-voi
 mcp==2.0.0
 python-dotenv==1.2.2
 vosk==0.3.45
+playwright==1.62.0

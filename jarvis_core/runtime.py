@@ -14,6 +14,7 @@ from .reminders import ReminderStore
 from .pc_shutdown_schedule import PcShutdownScheduleStore
 from .semantic_memory import SemanticMemory
 from .assistant_agent import ReadOnlyAgent
+from .gmail_digest import GmailDigestStore
 
 
 class JarvisCore:
@@ -43,6 +44,7 @@ class JarvisCore:
             base_dir / ".jarvis_data" / "pc_shutdown_schedule.sqlite3"
         )
         self.agent = ReadOnlyAgent(self)
+        self.gmail_digest = GmailDigestStore(base_dir / ".jarvis_data" / "gmail_digest.sqlite3")
 
     def handle(self, command):
         intent = self.brain.detect(command)

@@ -47,6 +47,25 @@ CASES = (
 )
 
 
+def performance_metrics(metrics):
+    """Summarize Ollama's nanosecond timings without changing model replies."""
+    values = {}
+    for name in ("total_duration", "load_duration", "prompt_eval_duration", "eval_duration"):
+        if name in metrics:
+            values[name.removesuffix("_duration") + "_seconds"] = round(
+                metrics[name] / 1_000_000_000, 3
+            )
+    for source, target in (("prompt_eval_count", "prompt_tokens"),
+                           ("eval_count", "output_tokens")):
+        if source in metrics:
+            values[target] = metrics[source]
+    if metrics.get("eval_duration", 0) > 0 and "eval_count" in metrics:
+        values["output_tokens_per_second"] = round(
+            metrics["eval_count"] * 1_000_000_000 / metrics["eval_duration"], 2
+        )
+    return values
+
+
 def evaluate(model, cases=CASES):
     client = LocalAI(model=model, timeout=120)
     client.keep_alive = "2m"
@@ -54,10 +73,11 @@ def evaluate(model, cases=CASES):
     for prompt, expected in cases:
         started = time.monotonic()
         try:
-            response = client.tool_chat(
+            response, metrics = client.tool_chat(
                 [{"role": "system", "content": AGENT_PROMPT},
                  {"role": "user", "content": prompt}],
                 READ_ONLY_TOOLS,
+                include_metrics=True,
             )
             calls = [
                 call.get("function", {}).get("name")
@@ -68,6 +88,7 @@ def evaluate(model, cases=CASES):
             rows.append({
                 "prompt": prompt, "expected": expected, "called": calls,
                 "passed": passed, "seconds": round(time.monotonic() - started, 2),
+                **performance_metrics(metrics),
             })
             print(f"{model}: {len(rows)}/{len(cases)}", file=sys.stderr, flush=True)
         except RuntimeError as error:

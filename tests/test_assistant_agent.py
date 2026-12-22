@@ -23,7 +23,7 @@ class ReadOnlyAgentTests(unittest.TestCase):
         messages, tools = core.local_ai.tool_chat.call_args.args
         self.assertEqual(tools, [])
         self.assertIn("Đang nói về phần cứng.", [item["content"] for item in messages])
-        self.assertLess(len(messages[0]["content"]), 300)
+        self.assertNotIn("search_memory", messages[0]["content"])
 
     def test_local_data_questions_still_use_tools(self):
         agent = ReadOnlyAgent(Mock())
@@ -201,6 +201,18 @@ class SemanticMemoryTests(unittest.TestCase):
 
 
 class AgentRoutingTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    async def _run_inline(function, *args, **kwargs):
+        """Keep mocked routing calls inside the test's event loop."""
+        return function(*args, **kwargs)
+
+    def setUp(self):
+        self.to_thread_patch = patch.object(
+            jarvis.asyncio, "to_thread", new=self._run_inline
+        )
+        self.to_thread_patch.start()
+        self.addCleanup(self.to_thread_patch.stop)
+
     def test_read_only_request_does_not_confuse_profile_with_file(self):
         self.assertTrue(jarvis._is_read_only_ai_request("Tìm file báo cáo"))
         self.assertFalse(jarvis._is_read_only_ai_request("Tôi muốn Chrome profile học"))
@@ -243,5 +255,5 @@ class AgentRoutingTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(handled)
         self.assertEqual(jarvis.last_command_response, "Câu trả lời AI")
-        recent.assert_called_once_with("gtk", limit=9)
-        answer.assert_called_once_with(current.rstrip("?"), history[:-1])
+        recent.assert_called_once_with("gtk", limit=20)
+        answer.assert_called_once_with(current, history[:-1])

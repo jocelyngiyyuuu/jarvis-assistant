@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Jarvis Tab Bridge",
+  "version": "1.0.0",
+  "description": "Lets local Jarvis list and close Chrome tabs in this profile.",
+  "permissions": ["tabs", "nativeMessaging"],
+  "background": {"service_worker": "background.js"},
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoGHLEOodJ7iJee9IE+Ufzhvy8Ag5WMWNUFNFH0mnDPvCW+/HWrr9qTfLrXwbU1yMqGNL0v98ikh2Do/wVFUwxzOBcBXWY5Qvq9g9NssOf3H8ReBBag7lxEFPRR+J8rky2wxnXOn5VNKPl1rNfgKEbfWqwJiCCdt0Y1zh6VfLwg34i2f7hDEHVytkitpeZY55bt8bzgX2mSw/+NDfjbtw4NFnazhBYrZ4JfJlWohTsSK4C8TuggjS2mrEbWo9Y0OPBNITcGzFTNwlSqitdl9NnioRi/3ef09vM116WNzCk7nfcE6Iq6FlGgFEPwe/rcGf/lnngBJpqxfHPWBpBNJurwIDAQAB"
+}

@@ -7,6 +7,10 @@ import jarvis
 
 
 class ChromeAutomationProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("jarvis._refresh_graphical_environment", return_value=True))
+        self.enterContext(patch("jarvis._jarvis_chrome_is_headless", return_value=False))
+
     def tearDown(self):
         jarvis.mcp_session = None
         jarvis.mcp_browser_pid = None
@@ -56,6 +60,44 @@ class ChromeAutomationProfileTests(unittest.TestCase):
         self.assertEqual(jarvis.managed_cdp_targets["youtube"], {"target-1"})
         self.assertIn("/json/activate/target-1", opened.call_args_list[1].args[0])
 
+    def test_youtube_reuses_unique_home_tab_when_video_tab_also_exists(self):
+        pages = [
+            {"id": "home", "type": "page", "url": "https://www.youtube.com/"},
+            {"id": "video", "type": "page", "url": "https://www.youtube.com/watch?v=abc"},
+        ]
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        response.read.return_value = __import__("json").dumps(pages).encode()
+        activated = MagicMock(status=200)
+        activated.__enter__.return_value = activated
+        activated.__exit__.return_value = False
+        jarvis.managed_cdp_targets["youtube"].clear()
+
+        with patch("jarvis.urlopen", side_effect=[response, activated]) as opened:
+            self.assertTrue(jarvis._ensure_jarvis_chrome_tab("https://www.youtube.com/"))
+
+        self.assertEqual(jarvis.managed_cdp_targets["youtube"], {"home"})
+        self.assertIn("/json/activate/home", opened.call_args_list[1].args[0])
+        self.assertEqual(opened.call_count, 2)
+
+    def test_youtube_does_not_create_third_identical_home_tab(self):
+        pages = [
+            {"id": "one", "type": "page", "url": "https://www.youtube.com/"},
+            {"id": "two", "type": "page", "url": "https://www.youtube.com/"},
+        ]
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        response.read.return_value = __import__("json").dumps(pages).encode()
+        jarvis.managed_cdp_targets["youtube"].clear()
+
+        with patch("jarvis.urlopen", return_value=response) as opened:
+            self.assertFalse(jarvis._ensure_jarvis_chrome_tab("https://www.youtube.com/"))
+
+        self.assertEqual(jarvis.managed_cdp_targets["youtube"], set())
+        opened.assert_called_once()
+
     def test_mcp_lookup_restores_unique_tab_after_service_restart(self):
         page = {
             "id": "target-1", "type": "page", "url": "https://www.youtube.com/",
@@ -93,6 +135,30 @@ class ChromeAutomationProfileTests(unittest.TestCase):
 
         self.assertIsNone(page_id)
         self.assertEqual(jarvis.managed_cdp_targets["youtube"], set())
+
+    def test_youtube_lookup_prefers_home_among_owned_video_tabs(self):
+        pages = [
+            {"id": "home", "type": "page", "url": "https://www.youtube.com/"},
+            {"id": "video", "type": "page", "url": "https://www.youtube.com/watch?v=abc"},
+        ]
+        session = AsyncMock()
+        session.call_tool.return_value = type("Result", (), {
+            "content": [type("Text", (), {
+                "text": (
+                    "1: YouTube (https://www.youtube.com/)\n"
+                    "2: Video (https://www.youtube.com/watch?v=abc)"
+                ),
+            })()],
+        })()
+        jarvis.managed_cdp_targets["youtube"] = {"home", "video"}
+
+        with patch.object(jarvis, "_cdp_pages", return_value=pages), patch.object(
+            jarvis, "youtube_page_id", None
+        ):
+            import asyncio
+            page_id = asyncio.run(jarvis.find_youtube_page(session))
+
+        self.assertEqual(page_id, 1)
 
     def test_new_cdp_tab_records_ownership_before_url_finishes_loading(self):
         pages = MagicMock()

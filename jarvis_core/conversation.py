@@ -24,6 +24,10 @@ class ConversationStore:
                 )
                 """
             )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS conversation_source_id "
+                "ON conversation_events(source, id)"
+            )
             connection.commit()
 
     def _connect(self):
@@ -52,6 +56,7 @@ class ConversationStore:
                 (max(0, int(event_id)), max(1, min(int(limit), 500))),
             ).fetchall()
         return [dict(row) for row in rows]
+
 
     def recent(self, limit=50):
         with self._lock, closing(self._connect()) as connection:

@@ -21,3 +21,6 @@ tts/OpenVoice/
 jarbis.py
 jarvis_before_discord.py
 jarvis_v1.0_discord.py
+
+# Per-machine ESP32 Wake-on-LAN targets
+/esp32/ir_bridge/src/wake_targets.local.h

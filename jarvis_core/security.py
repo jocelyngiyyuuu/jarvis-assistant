@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .text import normalize_text
+from .codex_terminal import parse_codex_request, parse_codex_control
+from .dialogue import normalize_request
 
 
 SAFE_WHEN_LOCKED = {
@@ -34,6 +36,12 @@ def classify_remote_command(command):
     )
     if any(pattern in plain for pattern in permanently_forbidden):
         return "forbidden"
+    control = parse_codex_control(command)
+    if control is not None:
+        return 'sensitive' if control[0] == 'read' else 'normal'
+    if (parse_codex_request(command) is not None
+            or parse_codex_request(normalize_request(command)) is not None):
+        return "normal"
     dangerous = (
         "sleep sau", "ngu sau", "suspend", "huy sleep sau", "shutdown",
         "tat may", "tat pc", "tat thiet bi", "khoi dong lai", "reboot", "xoa file",

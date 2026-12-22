@@ -209,14 +209,15 @@ DISCORD_USER_ID=thay_bang_user_id_duoc_phep
 # Khuyến nghị: giới hạn Jarvis vào đúng một channel
 DISCORD_CHANNEL_ID=thay_bang_channel_id
 DISCORD_VOICE_CHANNEL_ID=thay_bang_voice_channel_id
+DISCORD_VOICE_ENABLED=0
 
 # Tùy chọn: AI cục bộ
 OLLAMA_URL=http://127.0.0.1:11434
 OLLAMA_MODEL=qwen3-vl:4b-instruct
 OLLAMA_TEXT_MODEL=qwen3-vl:4b-instruct
 OLLAMA_VISION_MODEL=qwen3-vl:4b-instruct
-OLLAMA_KEEP_ALIVE=-1
-OLLAMA_VISION_KEEP_ALIVE=10m
+OLLAMA_KEEP_ALIVE=2m
+OLLAMA_VISION_KEEP_ALIVE=2m
 
 # Tùy chọn: cảm biến âm thanh (mặc định bật khi đã có model)
 VOICE_TRIGGER_ENABLED=1
@@ -226,7 +227,7 @@ VOICE_COMMAND_CAPTURE_ENABLED=0
 CLAP_PC_CONTROL_ENABLED=1
 ```
 
-Khi `DISCORD_VOICE_CHANNEL_ID` được cấu hình, Jarvis tự vào kênh thoại và chỉ
+Khi `DISCORD_VOICE_ENABLED=1` và `DISCORD_VOICE_CHANNEL_ID` được cấu hình, Jarvis tự vào kênh thoại và chỉ
 nhận giọng nói của tài khoản `DISCORD_USER_ID`. Bắt đầu mỗi lệnh bằng từ đánh
 thức `Jarvis`, ví dụ: `Jarvis tình trạng hệ thống`, `Jarvis mở YouTube cá nhân`
 hoặc `Jarvis tóm tắt Gmail`.
@@ -318,8 +319,22 @@ Sau khi khởi động lại dịch vụ, dùng `bật PC`, `đánh thức PC` h
 Jarvis gửi ba magic packet và phản hồi `Đã bật PC`; PC đích vẫn cần cắm điện,
 nối LAN và giữ nguồn chờ cho card mạng. Dùng `tắt PC` để chạy lệnh Windows
 `shutdown /s /t 0` qua SSH. PC phải bật OpenSSH Server, SSH key phải hoạt động
-không cần mật khẩu và host key phải có sẵn trong `known_hosts`. Lệnh tắt từ
-Discord luôn yêu cầu xác nhận trước khi thực hiện.
+không cần mật khẩu và host key phải có sẵn trong `known_hosts`. Tin nhắn
+`tắt PC` hoặc `tat pc` từ `DISCORD_USER_ID` trong `DISCORD_CHANNEL_ID` chạy ngay
+khi điều khiển Discord và lệnh nguy hiểm được bật. Khi Windows nhận lệnh qua
+SSH, Ubuntu ngủ sâu. Dùng `tắt PC, Ubuntu` để tắt hẳn cả hai máy với cùng
+điều kiện tài khoản và kênh. Khi SSH thất bại, Ubuntu vẫn chạy. Tắt Windows
+bằng Win + X → U → U cũng cho Ubuntu ngủ sau khi dịch vụ theo dõi nhận
+sự kiện tắt Windows, Deskflow ngắt kết nối và SSH đóng. Nhắn `bật` để ESP32
+đánh thức PC và laptop đang ngủ qua LAN. Laptop đã tắt hẳn cần nút nguồn.
+
+Sau khi Ubuntu thức dậy từ chế độ ngủ, kể cả khi nhấn nút nguồn, Jarvis
+gửi Wake-on-LAN đến PC Windows và báo “🟢 Ubuntu đã bật máy.” trong kênh
+Discord của Jarvis. Thông báo xác nhận Ubuntu đã thức dậy. Khởi động lại
+bot hoặc kết nối lại Discord không kích hoạt thao tác này.
+
+Lệnh thoại và hẹn giờ tắt PC
+qua Discord vẫn cần xác nhận.
 
 Có thể hẹn giờ tắt Windows PC bằng `tắt PC sau 30p`, `tắt PC sau 2h15` hoặc
 `tắt PC lúc 23:30`. Dùng `lịch tắt PC` để xem thời điểm đã đặt và
@@ -411,6 +426,14 @@ bash scripts/repair-jarvis-env.sh
 
 ## 9. Chrome riêng cho YouTube, Zalo và Gmail
 
+Kiểm tra Gmail nền dùng Chrome riêng ở chế độ **ẩn** (`--headless=new`), không
+bật cửa sổ lên. Khi bạn yêu cầu mở một trang, Jarvis dừng đúng tiến trình Chrome
+ẩn đã xác minh rồi mở Chrome hiển thị bằng cùng profile để dùng lại đăng nhập.
+Hai chế độ không chạy đồng thời trên cùng profile. Khi bạn đóng cửa sổ, lần
+kiểm tra nền tiếp theo có thể chạy Chrome ẩn, không tự bật lại cửa sổ. Nếu Chrome
+hiển thị đang mở, kiểm tra nền dùng tab Gmail có sẵn và không tự đưa nó lên trước.
+
+
 Jarvis tự tạo profile:
 
 ```text
@@ -482,6 +505,14 @@ Các lệnh YouTube không ghi profile sẽ dùng Chrome Jarvis ngay, không h�
 
 `youtube đang phát gì?` chỉ đọc metadata và trạng thái video; lệnh này không click, đổi focus, điều hướng, gọi `play()` hoặc `pause()`.
 
+Với Windows PC: `tạm dừng video youtube pc` (hoặc `tắt video ytb pc`)
+và `phát tiếp youtube pc` chạy qua SSH đã cấu hình bằng `PC_SSH_USER` và
+`PC_SSH_HOST`. Tính năng cần Chrome đang chạy với cổng debug 9222 và
+`--user-data-dir` riêng, thuộc đúng tài khoản Windows đó. Jarvis chỉ thao tác khi
+xác định được duy nhất một tab YouTube có video, rồi kiểm tra trạng thái phát/dừng.
+Nếu không truy cập hoặc xác minh được, Jarvis báo lỗi; không tự khởi động lại
+Chrome hay gửi phím media toàn hệ thống. Cần khởi động lại Jarvis để nạp mã mới.
+
 ### Zalo
 
 ```text
@@ -525,6 +556,35 @@ File trạng thái
 đề hoặc nội dung. Bản tóm tắt Gmail không được ghi vào stdout hay lịch sử hội
 thoại local.
 
+### Giao việc cho Codex qua Jarvis
+
+Gửi `mở terminal bật codex để kiểm tra và sửa lỗi Jarvis rồi chạy test` hoặc
+`mở codex để <yêu cầu>`. Jarvis mở Terminal trên Ubuntu và chuyển nguyên nội
+dung yêu cầu vào Codex CLI đã đăng nhập. Có hỗ trợ cách gõ `mwor terminal bật
+codex đề ...`. Các lệnh Codex qua Discord chạy ngay, không hỏi xác nhận.
+
+Mặc định Codex làm việc trong thư mục dự án Jarvis; có thể đặt
+`JARVIS_CODEX_WORKDIR` trong `.env` rồi khởi động lại Jarvis để đổi thư mục.
+Codex chạy với `workspace-write` và `--ask-for-approval never`. `mở codex` mở
+phiên không kèm yêu cầu và chụp ảnh màn hình gửi về Discord ngay.
+Jarvis giữ một phiên Codex riêng trong tmux; mở lại sẽ dùng phiên này.
+
+- `codex: <nội dung>`: nhập nguyên văn và nhấn Enter trong Codex đang chạy.
+- `codex: /model`, `codex: /help`, `codex: /status`: dùng lệnh `/` của Codex đã cài.
+- `xem codex`: đọc nội dung Terminal và gửi kèm ảnh màn hình hiện tại.
+- `codex nhấn lên`, `codex nhấn xuống`, `codex nhấn enter`, `codex nhấn esc`:
+  điều khiển menu/xác nhận giống bàn phím. `dừng codex` gửi Escape để ngắt lượt.
+- `tắt codex`: đóng phiên Codex do Jarvis quản lý; không thao tác phiên khác.
+
+Lệnh mở/nhập/phím/đóng Codex qua Discord chạy ngay, không dùng nút xác nhận.
+Trong Codex, thao tác vượt quyền sandbox sẽ báo lỗi thay vì hỏi cấp quyền.
+Nếu Codex đã thoát,
+Jarvis yêu cầu mở lại thay vì gửi nội dung vào shell. Ảnh `codex-screen-*.png`
+được dọn mỗi 30 phút khi Jarvis chạy, xóa ảnh đã quá 30 phút (thường giữ 30–60
+phút); không xóa ảnh khác. Lúc mở/chụp Codex cũng dọn ảnh quá hạn. Ảnh đã gửi
+lên Discord vẫn theo lịch sử của Discord. Kết quả sửa file cần xem trong Codex;
+thông báo nhập thành công của Jarvis chỉ xác nhận đã gửi thao tác.
+
 ### Cặp lệnh mở và đóng
 
 Khi Jarvis có lệnh mở một cửa sổ hoặc website, hãy dùng `tắt`, `đóng` hoặc
@@ -557,10 +617,24 @@ mục cũng chỉ đóng cửa sổ mà Jarvis vừa mở và theo dõi, không 
 window identity cho `wmctrl`, Jarvis sẽ báo không theo dõi được và từ chối lệnh
 đóng thay vì đoán hoặc đóng nhầm cửa sổ.
 
-`tắt tất cả` là ngoại lệ phá hủy có chủ đích: lệnh này đóng mọi cửa sổ ứng dụng
-GUI và toàn bộ tab nằm trong các cửa sổ trình duyệt đó, kể cả tài nguyên người
-dùng tự mở. Jarvis, TTS và Discord được giữ lại khi có thể. Các lệnh đóng riêng
-lẻ vẫn chỉ đóng exact target Jarvis đã ghi nhận trong lifecycle hiện tại.
+`tắt tất cả` đóng mọi cửa sổ ứng dụng GUI và các tab trong đó, kể cả cửa sổ
+người dùng tự mở; Jarvis và Terminal được giữ lại. Jarvis kiểm tra lại cửa sổ,
+tiến trình và profile Chrome trước khi đóng. Cửa sổ không xác minh được sẽ được
+báo là chưa đóng. Để theo dõi cả ứng dụng Wayland, cài cầu nối GNOME bằng
+`python3 scripts/install-window-bridge.py`. Lệnh `liệt kê cửa sổ` hiển thị
+cửa sổ đang mở; `tắt cửa sổ <số>` đóng đúng cửa sổ đã liệt kê.
+
+Để Jarvis theo dõi từng tab Chrome do bạn hoặc Jarvis mở, chạy
+`python3 scripts/install-tab-bridge.py`, sau đó vào `chrome://extensions`, bật
+Developer mode và chọn Load unpacked từ thư mục `packaging/chrome-tab-bridge`.
+Lặp lại trong mỗi Chrome profile muốn theo dõi. Dùng `liệt kê tab`, rồi
+`tắt tab <số>` hoặc `tắt tab <tên>`. Nếu nhiều tab trùng tên, Jarvis yêu cầu
+chọn số. Mỗi lệnh đóng kiểm tra lại ID, cửa sổ, URL và tên tab ngay trước khi
+thực hiện.
+
+Nếu chưa bật Tab Bridge trong một profile, `liệt kê tab` chỉ thấy tab Chrome
+Jarvis và các profile đã kết nối; Jarvis sẽ ghi rõ phạm vi này thay vì coi đó
+là toàn bộ tab Chrome đang mở.
 
 Tóm tắt Zalo chỉ đọc các hội thoại trong phạm vi được yêu cầu. Jarvis trả nội
 dung cho kênh yêu cầu nhưng stdout/systemd journal chỉ ghi trạng thái hoàn thành,
@@ -612,13 +686,127 @@ dẫn ngoài home/dự án không được công cụ đọc tài liệu mở.
 .venv/bin/python scripts/eval_local_ai.py qwen3-vl:4b-instruct
 ```
 
+Mỗi tình huống ghi thời gian thực tế, số token đầu vào/đầu ra, thời gian nạp
+model, thời gian xử lý prompt và tốc độ sinh token nếu Ollama trả các số đo đó.
+Dùng `--output <đường-dẫn.json>` để lưu kết quả chi tiết và so sánh các lần đo.
+
 Trên máy phát triển ngày 09/10/2026, bài đo chọn công cụ ở lượt đầu đạt
 `30/30` với `qwen3-vl:4b-instruct`, `28/30` với `qwen3-vl:4b` và `20/30` với
 `qwen2.5:3b`. Bản Instruct vẫn là Qwen3-VL 4.4B, nhưng không sinh phần thinking
 ẩn nên phản hồi nhanh hơn trên máy này. Đây là số liệu của bộ câu
-hỏi nhỏ, không đo độ đúng của toàn bộ câu trả lời. Với câu hỏi rõ ràng về dữ
-liệu máy, Jarvis yêu cầu model gọi công cụ trước khi trả lời; nếu model bỏ qua,
-Jarvis nhắc lại một lần và không dùng câu trả lời thiếu dữ kiện.
+hỏi nhỏ, không đo độ đúng của toàn bộ câu trả lời. Với câu hỏi rõ ràng về trạng thái máy hoặc lời nhắc, Jarvis lấy dữ liệu bằng
+công cụ trước rồi chỉ gọi model để viết câu trả lời. Các yêu cầu dữ liệu khác
+vẫn yêu cầu model gọi công cụ; nếu model bỏ qua, Jarvis nhắc lại một lần và
+không dùng câu trả lời thiếu dữ kiện.
+
+### Tổng kết Gmail lúc 22:00 hằng ngày
+
+Jarvis tự gửi bản tổng kết Gmail vào kênh Discord đang cấu hình, lúc 22:00 theo
+`Asia/Ho_Chi_Minh`. Khoảng tổng kết là **22:00 hôm trước → 22:00 hôm nay** để
+không bỏ sót hai giờ cuối ngày. Lấy cả thư đã đọc/chưa đọc và thư đã lưu trữ;
+không gồm Spam, Thùng rác và thư do bạn gửi.
+
+Bản tổng kết dùng người gửi, tiêu đề, đoạn xem trước và nêu việc cần làm nếu
+email nói rõ. Tối đa 500 luồng thư mỗi kỳ; nếu vượt giới hạn sẽ báo rõ bản chưa
+đầy đủ. Không mở từng email, không đánh dấu đã đọc và **không phát TTS**.
+Lịch này không thêm nội dung email vào lịch sử trò chuyện của ứng dụng.
+
+Gmail được đọc trong một tab nền tạm thời trên Chrome riêng đã xác minh; tab đó
+được đóng sau khi đọc. Không đổi tab Gmail người dùng đang xem, không đưa cửa
+sổ lên trước. Chrome chạy ẩn nếu không có cửa sổ đang mở.
+
+```text
+lịch tổng kết gmail
+bật tổng kết gmail hằng ngày
+tắt tổng kết gmail hằng ngày
+```
+
+Lịch và tiến độ gửi được lưu riêng trong `.jarvis_data/gmail_digest.sqlite3` với
+quyền truy cập của tài khoản máy. Bản đã gửi xong không tự gửi lại khi Jarvis
+khởi động lại; nếu gửi nhiều phần, lần thử sau tiếp tục phần chưa gửi. Một sự cố
+đúng giữa lúc Discord nhận tin và lưu tiến độ vẫn có thể gây lặp phần cuối.
+
+Máy cần bật, Jarvis đang chạy, Gmail đăng nhập và Discord kết nối để gửi đúng
+lịch. Nếu bị gián đoạn, Jarvis thử lại kỳ 22:00 gần nhất khi hoạt động trở lại.
+Bật lịch mới sau 22:00 sẽ bắt đầu từ 22:00 ngày hôm sau.
+
+### Trò chuyện và yêu cầu tự nhiên
+
+Câu đời thường, lời cảm ơn, lời sửa ý và câu hỏi giả định đi thẳng tới phần trò
+chuyện, không qua bước đoán lệnh. Jarvis dùng tối đa 20 tin gần nhất của đúng
+kênh, trong ngân sách 12.000 ký tự; tin dài giữ phần đầu và cuối khi rút gọn.
+Câu hỏi tiếp nối về dữ liệu máy vẫn phải có kết quả công cụ thật. Hội thoại
+thông thường không tự tạo ghi nhớ lâu dài.
+
+Bạn có thể nói tự nhiên, chẳng hạn:
+
+```text
+Hôm nay mình hơi mệt, chẳng muốn học gì cả.
+Không, ý mình là Python, không phải Java.
+Nói dễ hiểu hơn, lấy ví dụ gần gũi nhé.
+Jarvis ơi, bạn mở YouTube giúp mình với nhé.
+Bạn tìm tài liệu NWC trong Downloads giúp mình nhé.
+Nhạc hơi to, giảm âm lượng xuống một chút giúp mình.
+Cho mình nghe bài thứ hai nhé.
+Bạn bật quạt giúp mình nhé.
+```
+
+Các câu chức năng rõ ràng dùng bộ xử lý hiện có. Yêu cầu chưa khớp có thể được
+model chuyển thành kế hoạch có kiểu cho tìm YouTube/file, chọn kết quả hoặc âm
+lượng; chỉ các thao tác được cho phép mới được thực thi. Ngữ cảnh kết quả được
+lấy theo kênh, có thời hạn và kiểm tra lại trước khi mở. Câu phủ định, giả định
+và câu hỏi cách làm không cấp quyền thực hiện thao tác. Những yêu cầu gửi tin,
+điện nguồn và xóa vẫn dùng luồng riêng đang có.
+
+Trên Discord, trò chuyện hiển thị trạng thái đang gõ và một câu trả lời cuối.
+Tìm file không còn yêu cầu chọn Chrome profile. Nói “tạm biệt” chỉ nhận lời chào,
+không thoát dịch vụ.
+
+Chạy bài đánh giá với model đang cấu hình, chỉ sinh câu trả lời/kế hoạch và không
+thực thi kế hoạch:
+
+```bash
+.venv/bin/python scripts/eval_dialogue.py --output /tmp/jarvis-dialogue.json
+```
+
+Bài đánh giá chứa 4 tình huống trò chuyện cần đọc đánh giá bằng tay và 6 tình
+huống kế hoạch có kết quả mong đợi. Đây là bộ mẫu nhỏ; chất lượng câu trả lời
+vẫn phụ thuộc model, không phải một chứng nhận độ chính xác hội thoại.
+
+### Lệnh tiếp nối và quy trình nhiều bước
+
+Jarvis giữ danh sách file/YouTube riêng theo từng kênh trong 5 phút. Sau khi
+mở hoặc tìm YouTube, có thể nói `tìm bài về mạng`, `mở cái thứ hai`, rồi
+`tiếp đi` hoặc `đổi sang cái khác`. Nếu danh sách bị thay đổi bởi kênh khác,
+Jarvis yêu cầu tìm lại trước khi mở video. `mở cái đó` chỉ tự mở khi danh sách
+có đúng một kết quả.
+
+Các quy trình hỗ trợ tối đa 4 bước tìm/mở file hoặc YouTube, ví dụ:
+
+```text
+mở youtube rồi tìm bài về mạng rồi mở cái thứ hai
+tìm tài liệu NWC trong Downloads rồi mở bản mới nhất
+```
+
+Tìm file theo phạm vi hỗ trợ `Downloads`, `Documents`, `Desktop`. Jarvis quét
+phạm vi đọc được, giữ tối đa 20 kết quả mới nhất theo thời gian sửa file. Lệnh
+`mở bản mới nhất` kiểm tra lại file còn tồn tại và dùng bộ mở file có xác minh
+cửa sổ. Một bước thất bại sẽ dừng các bước sau; quy trình không hoàn tác những
+bước trước đã thành công. Những thao tác khác dùng lệnh riêng.
+
+Giao diện GTK hiển thị bước đang xử lý và số giây chờ. Nút **Dừng AI** xuất hiện
+khả dụng trong giai đoạn AI chỉ đọc; nó ngăn thực hiện bước tiếp theo và trả lại
+giao diện. Yêu cầu Ollama đang chạy có thể còn xử lý đến khi trả lời hoặc hết
+thời gian kết nối. Nút này không hủy một thao tác desktop đã bắt đầu.
+
+Mở video chỉ báo thành công sau khi kiểm tra URL, mã video trong trình phát và
+trạng thái tải trên đúng tab Jarvis quản lý. Nếu chưa kiểm tra được, Jarvis báo
+đang chờ xác minh; mở video không đồng nghĩa âm thanh đang phát.
+
+Phần thực thi được tách thành `command_execution.py`, `ai_execution.py`,
+`action_verification.py`, `ipc_commands.py` và `ipc_client.py` trong `jarvis_core`.
+Client IPC cũ vẫn nhận một phản hồi cuối; client mới có thể yêu cầu các bản tin
+trạng thái bằng `progress: true` và đặt `request_id` để dừng giai đoạn AI.
 
 ## 12. Kiểm thử trước khi vận hành hoặc cập nhật
 
@@ -773,3 +961,64 @@ Không commit các dữ liệu sau:
 - Không gửi tin Zalo thật trong test nếu chưa có xác nhận.
 - Không công bố nội dung Zalo hoặc exception MCP nội bộ.
 - Không báo thao tác thành công trước khi runtime xác minh xong.
+
+### Hẹn mở máy bằng Discord
+
+ESP32 nhận lệnh của chủ tài khoản trong kênh điều khiển, kể cả khi Ubuntu đang
+ngủ S3. Cấp nguồn riêng cho ESP32 và giữ kết nối Wi-Fi cùng mạng LAN với hai
+máy. Chờ tin xác nhận của ESP32 trước khi cho laptop ngủ.
+
+- `mở máy lúc 9h30` hoặc `bật lúc 9h30` để đánh thức hai máy.
+- `mở máy lúc 9h30 và bật báo thức` để phát lặp video iGJuDHh3blQ ở mức 100%
+  trên đầu ra âm thanh mặc định của Ubuntu. Kiểm tra tai nghe trước khi dùng.
+- `lịch bật` để xem lịch, `hủy lịch bật` để bỏ lịch.
+- `tắt báo thức` hoặc đóng cửa sổ video để dừng và trả lại âm lượng.
+
+Một lịch dùng một lần, tính theo giờ Việt Nam. Giờ đã qua được đặt cho ngày
+mai. Lịch mới thay lịch cũ. Lịch lưu trong NVS; sau khi mất điện, ESP32 cần
+đồng bộ giờ trước khi chạy. Khi đến giờ ESP32 phát Wake-on-LAN và gửi thông
+báo qua Discord nếu có báo thức. Jarvis kiểm tra lại các tin gần nhất khi kết
+nối, chỉ nhận thông báo từ chính bot trong kênh đã đặt trong tối đa ba phút.
+Báo thức cần Discord, Jarvis và phiên Ubuntu đang đăng nhập. Nếu trình phát
+YouTube lỗi, Jarvis dùng chuông cục bộ. Tắt hẳn Ubuntu sẽ không nhận được
+Wake-on-LAN trên laptop này.
+
+Khi báo thức đang phát, mở khóa Ubuntu sẽ dừng cả video và chuông dự phòng,
+rồi khôi phục âm lượng đã lưu. Nếu Discord kết nối chậm và gửi báo thức sau
+khi bạn đã mở khóa, Jarvis bỏ qua báo thức đã đến giờ đó. Bạn vẫn có thể nhắn
+`tắt báo thức` khi màn hình đang khóa.
+
+### Tài liệu đầu ngày trên Windows
+
+Tác vụ Windows `Jarvis-DailyDoc` mở tài liệu trong trình duyệt mặc định của
+tài khoản đã đăng nhập, trễ 8 giây. Tệp `%LOCALAPPDATA%\Jarvis\DailyDoc\last.txt`
+lưu ngày Windows nhận lệnh mở. Đăng nhập lại trong ngày sẽ bỏ qua. Lịch tự chạy
+trên Windows ngay cả khi Ubuntu tắt. Cần đăng nhập Google để xem tài liệu riêng.
+
+Trong Jarvis → Nguồn & lịch hoặc Discord, dùng `mở tài liệu PC` để mở ngay qua
+tác vụ `Jarvis-DailyDoc-Open`, kể cả khi lịch tắt. Lệnh này cũng ghi nhận ngày
+đã mở. Dùng `lịch mở tài liệu PC`, `bật lịch mở tài liệu PC`, `tắt lịch mở tài liệu PC`
+để kiểm tra hoặc thay đổi lịch. Lệnh từ Ubuntu cần Windows đang kết nối SSH.
+
+### Deskflow sau khi Ubuntu thức dậy
+
+Jarvis ghi nhận phiên Deskflow Flatpak khi Ubuntu vừa thức. Sau khi mở khóa,
+Jarvis khởi động lại phiên đó một lần để làm mới kết nối chia sẻ clipboard.
+Chuột và bàn phím dùng chung có thể ngắt vài giây. Nếu Deskflow đã tắt hoặc
+bạn đã mở phiên mới trong lúc chờ, Jarvis giữ nguyên trạng thái đó.
+
+### Cấu hình riêng trên từng máy
+
+- Trong `esp32/ir_bridge/src`, chép `wake_targets.example.h` thành
+  `wake_targets.local.h` và điền địa chỉ MAC thật trước khi nạp ESP32.
+  Nếu thiếu file này, bản build dùng địa chỉ mẫu. Git bỏ qua file cấu hình riêng.
+- Đặt `JARVIS_DAILY_DOC_URL` trong `.env` trước khi tạo tác vụ Windows bằng
+  `windows_daily_doc.installation_script()`. Lệnh xem, bật, tắt và mở tài liệu
+  sử dụng tác vụ đã cài trên Windows.
+- `OLLAMA_KEEP_ALIVE=2m` và `OLLAMA_VISION_KEEP_ALIVE=2m` cho phép Ollama giải
+  phóng mô hình sau hai phút không nhận yêu cầu AI. Kiểm tra bằng `ollama ps`.
+- Trong cửa sổ trò chuyện, chọn **Thu gọn** hoặc **Mở rộng** cạnh **Có gì mới?**.
+  Jarvis ghi nhớ lựa chọn khi mở lại giao diện.
+- Hai mẫu trong `packaging/jarvis-pc-power.service` và
+  `packaging/jarvis-pc-follow-poweroff.sudoers` cần thay `@USER@` bằng tên
+  tài khoản Ubuntu trước khi cài. Kiểm tra đường dẫn ổ Projects trên máy.

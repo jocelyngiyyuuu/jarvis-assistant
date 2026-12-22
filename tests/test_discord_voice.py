@@ -14,6 +14,10 @@ from jarvis_core.discord_voice import (
 
 
 class DiscordVoiceChannelCommandTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(jarvis.CORE.conversation, "add"))
+        self.enterContext(patch.object(jarvis.CORE.security, "audit"))
+
     def make_message(self, *, voice_channel=None, voice_client=None, guild=True):
         author = SimpleNamespace(
             voice=(
