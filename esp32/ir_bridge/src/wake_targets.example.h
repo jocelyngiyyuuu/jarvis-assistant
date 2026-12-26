@@ -1,0 +1,6 @@
+#pragma once
+// Copy to wake_targets.local.h and replace with the wired adapters' MACs.
+constexpr uint8_t kWakeMacs[][6] = {
+    {0x02, 0x00, 0x00, 0x00, 0x00, 0x01},  // Windows
+    {0x02, 0x00, 0x00, 0x00, 0x00, 0x02},  // Ubuntu
+};

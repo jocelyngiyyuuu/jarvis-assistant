@@ -1,0 +1,13 @@
+[Unit]
+Description=Shut down Ubuntu after Windows shuts down and Deskflow disconnects
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+EnvironmentFile=%h/.config/jarvis/pc-power.env
+ExecStart=/usr/bin/python3 -u %h/.local/lib/jarvis-pc-follow-shutdown.py
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=graphical-session.target

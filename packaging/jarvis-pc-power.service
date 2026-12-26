@@ -1,0 +1,15 @@
+[Unit]
+Description=Wake the Windows PC when the Jarvis volume is mounted
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/home/@USER@
+
+[Service]
+Type=exec
+User=@USER@
+RemainAfterExit=yes
+EnvironmentFile=/home/@USER@/.config/jarvis/pc-power.env
+ExecStart=/usr/bin/python3 /usr/local/libexec/jarvis-pc-power.py /run/media/@USER@/Projects
+
+[Install]
+WantedBy=multi-user.target
