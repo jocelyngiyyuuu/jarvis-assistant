@@ -3,16 +3,21 @@
 import asyncio
 
 from .deskflow_resume import refresh_deskflow
+from .phone_presence import record_resume
 
 
 async def wake_windows(send_wol):
     # LAN can take several seconds to reconnect. UDP success alone doesn't
     # mean the packet reached the PC, so spread the sends across link recovery.
     sent = 0
-    for delay in (0, 2, 3, 5, 6):
+    bursts = 0
+    for delay in (0, 2, 2, 2, 3, 3, 4, 5, 6, 8):
         await asyncio.sleep(delay)
         try:
             sent += await asyncio.to_thread(send_wol)
+            bursts += 1
+            if bursts >= 5:
+                break
         except OSError:
             continue
         except ValueError:
@@ -50,6 +55,7 @@ async def consume_events(stream, send_wol, get_channel):
                 if sleeping is False:
                     continue
                 sleeping = False
+                record_resume()
                 print("Jarvis: Ubuntu resumed.", flush=True)
                 active = asyncio.create_task(after_resume(send_wol, get_channel))
                 continue

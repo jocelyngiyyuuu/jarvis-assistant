@@ -221,6 +221,7 @@ HELP_CATEGORIES = {
             ("Xem lịch mở tài liệu", "lịch mở tài liệu PC"),
             ("Bật mở tài liệu đầu ngày", "bật lịch mở tài liệu PC"),
             ("Tắt mở tài liệu đầu ngày", "tắt lịch mở tài liệu PC"),
+            ("Tắt báo thức", "tắt báo thức"),
             ("Tắt PC qua SSH", "tắt PC"),
             ("Hẹn tắt PC sau 30 phút", "tắt PC sau 30p"),
             ("Hẹn tắt PC lúc 23:30", "tắt PC lúc 23:30"),

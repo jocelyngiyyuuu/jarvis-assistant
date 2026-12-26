@@ -21,6 +21,11 @@ class JarvisCore:
     def __init__(self, base_dir):
         base_dir = Path(base_dir)
         self.base_dir = base_dir.resolve()
+        private = base_dir / ".jarvis_data"
+        private.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if private.is_symlink():
+            raise ValueError("Jarvis data directory must not be a symbolic link")
+        private.chmod(0o700)
         self.brain = NaturalLanguageRouter()
         self.memory = MemoryStore(base_dir / ".jarvis_data" / "memory.sqlite3")
         self.semantic_memory = SemanticMemory(

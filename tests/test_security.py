@@ -66,3 +66,45 @@ class SecurityPolicyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_missing_corrupt_or_untyped_settings_are_locked(self):
+        locked = {"discord_enabled": False, "dangerous_enabled": False}
+        with tempfile.TemporaryDirectory() as directory:
+            store = RemoteSecurity(directory)
+            self.assertEqual(store.settings(), locked)
+            for text in ("{", "null", "[]", "{}", '{"discord_enabled":true}',
+                         '{"discord_enabled":"false","dangerous_enabled":true}'):
+                store.settings_path.write_text(text)
+                self.assertEqual(store.settings(), locked)
+            store.set_discord_enabled(True)
+            self.assertTrue(store.settings()["discord_enabled"])
+            self.assertFalse(store.settings()["dangerous_enabled"])
+            self.assertEqual(store.settings_path.stat().st_mode & 0o777, 0o600)
+            store.settings_path.unlink()
+            self.assertEqual(RemoteSecurity(directory).settings(), locked)
+
+
+class DiscordGuardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_channel_does_not_start_bot(self):
+        import jarvis
+        from unittest.mock import patch
+        with patch.dict(jarvis.os.environ, DISCORD_TOKEN="dummy", DISCORD_USER_ID="1",
+                        DISCORD_CHANNEL_ID=""), patch.object(jarvis.discord, "Client") as client:
+            self.assertFalse(await jarvis.start_discord_bot())
+            client.assert_not_called()
+
+    async def test_confirmation_checks_channel_and_current_policy(self):
+        import jarvis
+        from unittest.mock import AsyncMock, Mock, patch
+        view = jarvis.DiscordDangerConfirmationView("test", 42, 22)
+        event = Mock(channel_id=23, response=AsyncMock(), followup=AsyncMock())
+        event.user.id = 42
+        self.assertFalse(await view._check(event))
+        event.channel_id = 22
+        with patch.object(jarvis.CORE.security, "settings", return_value={
+                "discord_enabled": False, "dangerous_enabled": True}), \
+             patch.object(jarvis.CORE.security, "audit"), \
+             patch.object(jarvis, "route_command", new=AsyncMock()) as route:
+            await view.confirm.callback(event)
+            route.assert_not_awaited()
+            event.followup.send.assert_awaited_once()

@@ -7363,6 +7363,25 @@ def save_gmail_state(state):
     temporary.replace(GMAIL_STATE_PATH)
 
 
+async def stop_alarm_command():
+    if await wake_alarm.stop():
+        return "Đã tắt chuông báo thức."
+    client = discord_client
+    if client and client.user:
+        try:
+            channel = await asyncio.wait_for(get_discord_notification_channel(), 4)
+            if channel:
+                when = await asyncio.wait_for(wake_alarm.skip_scheduled(
+                    channel, client.user.id, _env_int("DISCORD_CHANNEL_ID")
+                ), 6)
+                if when:
+                    return f"Đã tắt chuông lúc {when}. ESP32 vẫn giữ lịch bật máy."
+                return "Không có chuông đang reo. Chưa tìm thấy lịch báo thức sắp tới."
+        except Exception as error:
+            print("Jarvis: alarm lookup failed", type(error).__name__, flush=True)
+    return "Không có chuông đang reo. Chưa kiểm tra được lịch trên Discord."
+
+
 async def recover_esp_alarm():
     client = discord_client
     if client and client.user:
@@ -7530,7 +7549,7 @@ def build_wol_magic_packet(mac_address):
 
 
 def send_wake_on_lan(
-    mac_address=None, *, broadcast=None, port=None, repeat=3
+    mac_address=None, *, broadcast=None, port=None, repeat=3, interface=None
 ):
     """Broadcast magic packets from the always-on Jarvis device."""
     target_mac = str(mac_address or WOL_PC_MAC).strip()
@@ -7543,9 +7562,33 @@ def send_wake_on_lan(
     packet = build_wol_magic_packet(target_mac)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        if interface:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode())
         for _ in range(max(1, int(repeat))):
             client.sendto(packet, (target_broadcast, target_port))
     return max(1, int(repeat))
+
+
+def send_resume_wol():
+    # Wi-Fi and Ethernet may share a broadcast address. Send on each ready
+    # interface instead of letting Linux pick whichever reconnected first.
+    try:
+        rows = json.loads(subprocess.check_output(
+            ["/usr/sbin/ip", "-j", "-4", "addr", "show", "up"], timeout=2
+        ))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return send_wake_on_lan()
+    sent = 0
+    for row in rows:
+        if not any(a.get("broadcast") == WOL_BROADCAST for a in row.get("addr_info", [])):
+            continue
+        try:
+            sent += send_wake_on_lan(interface=row["ifname"])
+        except OSError:
+            continue
+    if not sent:
+        return send_wake_on_lan()
+    return sent
 
 
 def send_reliable_wake_on_lan(*, bursts=5, interval=1.0):
@@ -8849,6 +8892,9 @@ async def route_command(command, *, allow_local_ai=True, source="terminal"):
 
 async def _route_single_command(command, *, allow_local_ai=True, source="terminal"):
     command = command.strip()
+    if command.casefold() in ALARM_STOP:
+        set_command_response(await stop_alarm_command())
+        return True
     codex_control = parse_codex_control(command)
     if codex_control is not None:
         return await asyncio.to_thread(control_codex_terminal, *codex_control)
@@ -10087,7 +10133,8 @@ class DiscordZaloSendConfirmationView(discord.ui.View):
 
     async def interaction_check(self, interaction):
         owner_id = _env_int("DISCORD_USER_ID")
-        if self.used or interaction.user.id != owner_id:
+        if (self.used or interaction.user.id != owner_id
+                or interaction.channel_id != _env_int("DISCORD_CHANNEL_ID")):
             await interaction.response.send_message("Bạn không thể xác nhận yêu cầu này.", ephemeral=True)
             return False
         return True
@@ -10095,6 +10142,10 @@ class DiscordZaloSendConfirmationView(discord.ui.View):
     @discord.ui.button(label="Xác nhận gửi Zalo", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction, _button):
         self.used = True
+        policy = CORE.security.settings()
+        if not policy["discord_enabled"] or not policy["dangerous_enabled"]:
+            await interaction.response.edit_message(content="Điều khiển từ xa đang bị khóa.", view=None)
+            return
         await interaction.response.edit_message(content="⏳ Jarvis đang gửi tin Zalo…", view=None)
         ok, detail = await send_zalo_message(
             self.reminder.get("recipient", ""), self.reminder["content"], send=True,
@@ -10130,7 +10181,7 @@ class DiscordDangerConfirmationView(discord.ui.View):
         self.used = False
 
     async def _check(self, interaction):
-        if interaction.user.id != self.owner_id:
+        if interaction.user.id != self.owner_id or interaction.channel_id != self.channel_id:
             await interaction.response.send_message(
                 "Bạn không có quyền xác nhận yêu cầu này.", ephemeral=True
             )
@@ -10160,6 +10211,10 @@ class DiscordDangerConfirmationView(discord.ui.View):
         global last_command_response, last_response_attachment
         try:
             async with discord_command_lock:
+                policy = CORE.security.settings()
+                if not policy["discord_enabled"] or not policy["dangerous_enabled"]:
+                    await interaction.followup.send("Lệnh đã bị khóa trên Ubuntu.", ephemeral=True)
+                    return
                 last_command_response = None
                 last_response_attachment = None
                 await route_command(self.command, source="discord")
@@ -10367,6 +10422,7 @@ def discord_pair_action(raw, command, author, channel, owner_id, channel_id):
     if author != owner_id or channel != channel_id or not channel_id or command != raw:
         return None
     return {
+        "tắt": "suspend",  # ESP32 handles the fan and AC independently.
         "tắt pc": "suspend", "tat pc": "suspend",
         "tắt pc, ubuntu": "poweroff", "tat pc, ubuntu": "poweroff",
     }.get(raw.casefold())
@@ -10417,6 +10473,10 @@ async def start_discord_bot():
     if owner_id is None:
         print("Jarvis: Discord chưa chạy vì thiếu DISCORD_USER_ID trong .env.")
         print("Jarvis: Thêm ID Discord của bạn để chỉ bạn có quyền điều khiển máy.")
+        return False
+
+    if not channel_id or channel_id < 0:
+        print("Jarvis: Cần DISCORD_CHANNEL_ID hợp lệ để bật điều khiển Discord.")
         return False
 
     intents = discord.Intents.default()
@@ -10485,9 +10545,48 @@ async def start_discord_bot():
                     flush=True,
                 )
 
+    from jarvis_core.phone_presence import PhonePresence
+    presence = PhonePresence(_env_int("JARVIS_GPS_WEBHOOK_ID"), channel_id)
+
+    sleep_gate = PhonePresence(_env_int("JARVIS_GPS_WEBHOOK_ID"), channel_id,
+                               events=("sleep",))
+
+    def sleep_enabled():
+        settings = CORE.security.settings()
+        return (os.getenv("JARVIS_PHONE_SLEEP_ENABLED", "").strip() == "1"
+                and settings["discord_enabled"] and settings["dangerous_enabled"])
+
+    bedtime_lock = asyncio.Lock()
+
     @client.event
     async def on_message(message):
         global discord_notification_channel_id
+        # Dedicated iPhone events never enter the general command/AI handler.
+        if getattr(message, "webhook_id", None):
+            if sleep_gate.accept(message) == "sleep":
+                if not sleep_enabled():
+                    await message.reply("Đã nhận sleep; tính năng chưa được bật hoặc đang bị khóa.",
+                                        mention_author=False)
+                    return
+                async def notify_sleep(text):
+                    await message.reply(text, mention_author=False)
+                if bedtime_lock.locked():
+                    await notify_sleep("Jarvis đang xử lý yêu cầu ngủ.")
+                    return
+                async with bedtime_lock:
+                    CORE.security.audit("discord", "phone sleep", "confirm", "accepted",
+                                        message.webhook_id, channel_id)
+                    await discord_shutdown_pair(message, "suspend")
+                return
+            if presence.accept(message) == "away":
+                settings = CORE.security.settings()
+                if settings["discord_enabled"] and settings["dangerous_enabled"]:
+                    CORE.security.audit("discord", "gps away", "confirm", "accepted",
+                                        message.webhook_id, channel_id)
+                    await discord_shutdown_pair(message, "suspend")
+            return
+        if getattr(message, "edited_at", None):
+            return
         if message.author.bot:
             wake_alarm.accept(message, client.user.id, channel_id)
             return
@@ -10522,9 +10621,7 @@ async def start_discord_bot():
                 )
             return
 
-        # Khi .env không khóa một channel cụ thể, dùng kênh hợp lệ gần nhất
-        # của chính chủ làm nơi gửi lời nhắc chủ động.
-        discord_notification_channel_id = message.channel.id
+        discord_notification_channel_id = channel_id
 
         command = raw_command
 
@@ -10532,9 +10629,11 @@ async def start_discord_bot():
         if esp_command(command):
             return
         if command.casefold() in ALARM_STOP and message.channel.id == channel_id:
-            stopped = await wake_alarm.stop()
-            await message.reply("Đã tắt báo thức." if stopped else "Không có báo thức đang phát.",
-                                mention_author=False)
+            await message.reply(await stop_alarm_command(), mention_author=False)
+            return
+
+        if not CORE.security.settings()["discord_enabled"] and not CORE.security.is_allowed_when_locked(command):
+            await message.reply("🔒 Điều khiển Discord đang bị khóa trên Ubuntu.", mention_author=False)
             return
 
         if message.attachments and await _handle_discord_marked_screenshot(message):
@@ -10922,7 +11021,7 @@ async def main():
             asyncio.create_task(recover_esp_alarm())
         return channel
     unlock_task = asyncio.create_task(wake_alarm.watch_unlock())
-    resume_task = asyncio.create_task(watch_resume(send_wake_on_lan, resume_channel))
+    resume_task = asyncio.create_task(watch_resume(send_resume_wol, resume_channel))
     discord_task = asyncio.create_task(supervise_discord_bot())
     reminder_task = asyncio.create_task(reminder_dispatch_loop())
     gmail_task = asyncio.create_task(gmail_monitor_loop())

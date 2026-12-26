@@ -11,13 +11,17 @@ class PairTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(jarvis, "PC_SSH_HOST", "192.0.2.2"))
 
     def test_owner_channel_and_exact_message(self):
-        for text, action in [('tắt pc', 'suspend'), ('tắt PC, Ubuntu', 'poweroff')]:
+        for text, action in [('tắt', 'suspend'), ('TẮT', 'suspend'), ('tắt pc', 'suspend'), ('tắt PC, Ubuntu', 'poweroff')]:
             self.assertEqual(jarvis.classify_remote_command(text), 'confirm')
             parse = jarvis.discord_pair_action
             self.assertEqual(parse(text, text, 1, 2, 1, 2), action)
             self.assertIsNone(parse(text, text, 3, 2, 1, 2))
             self.assertIsNone(parse(text, text, 1, 3, 1, 2))
-            self.assertIsNone(parse(text, 'tắt', 1, 2, 1, 2))
+            self.assertIsNone(parse(text, 'tắt quạt', 1, 2, 1, 2))
+            self.assertFalse(jarvis.esp_command(text))
+        for other in ('tat', 'tắt quạt', 'tắt báo thức', 'tắt!', 'tắt sau 5p'):
+            self.assertIsNone(parse(other, other, 1, 2, 1, 2))
+            self.assertIsNone(parse(other, 'tắt', 1, 2, 1, 2))
         self.assertIsNone(parse('tắt pc sau 5p', 'tắt pc sau 5p', 1, 2, 1, 2))
 
     async def test_actions(self):

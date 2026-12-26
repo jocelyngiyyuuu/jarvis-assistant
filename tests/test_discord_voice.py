@@ -17,6 +17,9 @@ class DiscordVoiceChannelCommandTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.object(jarvis.CORE.conversation, "add"))
         self.enterContext(patch.object(jarvis.CORE.security, "audit"))
+        self.enterContext(patch.object(jarvis.CORE.security, "settings", return_value={
+            "discord_enabled": True, "dangerous_enabled": True,
+        }))
 
     def make_message(self, *, voice_channel=None, voice_client=None, guild=True):
         author = SimpleNamespace(

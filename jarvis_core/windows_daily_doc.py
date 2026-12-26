@@ -89,7 +89,15 @@ def installation_script():
     url = os.environ.get("JARVIS_DAILY_DOC_URL", "").strip()
     if not re.fullmatch(r"https://docs\.google\.com/document/d/[\w-]+/edit(?:\?[\w.=&%-]+)?", url):
         raise ValueError("Set JARVIS_DAILY_DOC_URL to a Google Docs edit URL")
-    return _INSTALL_TEMPLATE.replace("__URL__", url)
+    script = _INSTALL_TEMPLATE.replace("__URL__", url)
+    dots = os.environ.get("JARVIS_DAILY_DOTS_URL", "").strip()
+    if dots:
+        if not re.fullmatch(r"https://chatgpt\.com/dots/[a-f0-9]{64}~[a-f0-9]{32}", dots):
+            raise ValueError("Invalid JARVIS_DAILY_DOTS_URL")
+        # Only the automatic task opens the additional page.
+        launch = f"Start-Process -FilePath '{url}'"
+        script = script.replace(launch, launch + "\nif($auto){Start-Process -FilePath '" + dots + "'}")
+    return script
 
 
 def remote(script, user, host):

@@ -4,6 +4,7 @@ After=network-online.target
 
 [Service]
 Type=simple
+UMask=0077
 # /home/khoa/Projects may point at a removable or separately mounted volume.
 # Wait here instead of entering a rapid 203/EXEC restart loop during login.
 ExecStartPre=/bin/sh -c 'until test -x %h/Projects/jarvis/.venv/bin/python; do sleep 2; done'

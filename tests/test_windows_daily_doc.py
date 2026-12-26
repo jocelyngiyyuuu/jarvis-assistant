@@ -23,3 +23,15 @@ class DailyDocTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(doc.parse_command('mở tài liệu PC https://example.com'))
         with patch.object(doc, 'remote', return_value=['enabled', '2026-12-22']):
             self.assertIn('2026-12-22', doc.control('status', 'user', 'pc'))
+
+    def test_extra_page_is_automatic_only(self):
+        url = "https://docs.google.com/document/d/example/edit"
+        dots = "https://chatgpt.com/dots/" + "a"*64 + "~" + "b"*32
+        with patch.dict(doc.os.environ, JARVIS_DAILY_DOC_URL=url, JARVIS_DAILY_DOTS_URL=dots):
+            script = doc.installation_script()
+            self.assertIn("if($auto){Start-Process -FilePath '" + dots + "'}", script)
+            self.assertLess(script.index(url), script.index(dots))
+            self.assertLess(script.index(dots), script.index("WriteAllText"))
+            doc.os.environ["JARVIS_DAILY_DOTS_URL"] += "';exit"
+            with self.assertRaises(ValueError):
+                doc.installation_script()

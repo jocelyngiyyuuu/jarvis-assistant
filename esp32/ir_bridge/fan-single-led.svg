@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="570" viewBox="0 0 1080 570">
+<rect width="1080" height="570" fill="#f5f8fa"/>
+<g font-family="DejaVu Sans" fill="#18334a" font-size="20">
+<text x="45" y="54" font-size="30" font-weight="bold">Jarvis  /  Mạch thử một LED hồng ngoại</text>
+<text x="45" y="93">Cấp nguồn USB cho ESP32-S3. Rút nguồn trước khi nối dây.</text>
+<rect x="44" y="136" width="205" height="276" rx="18" fill="#143856"/>
+<rect x="785" y="136" width="246" height="276" rx="18" fill="#183f42"/>
+<g fill="white" font-weight="bold">
+<text x="69" y="175">ESP32-S3</text><text x="856" y="175">2N2222</text>
+<text x="166" y="227">3V3</text><text x="138" y="302">GPIO8</text><text x="160" y="377">GND</text>
+<text x="809" y="227">C   Collector</text><text x="809" y="302">B   Base</text><text x="809" y="377">E   Emitter</text>
+</g>
+<g stroke-width="5" fill="none">
+<path stroke="#ba452e" d="M249 220H785"/>
+<path stroke="#137974" d="M249 295H785"/>
+<path stroke="#33485d" d="M249 370H785"/>
+</g>
+<g fill="#fff" stroke="#647789" stroke-width="2">
+<rect x="315" y="199" width="120" height="42" rx="8"/>
+<rect x="315" y="274" width="120" height="42" rx="8"/>
+<rect x="482" y="199" width="260" height="42" rx="8"/>
+</g>
+<g text-anchor="middle" font-weight="bold">
+<text x="375" y="227">220 Ω</text><text x="375" y="302">1 kΩ</text>
+<text x="612" y="227">A (+)   TSAL6400   K (−)</text>
+</g>
+<text x="45" y="469" font-weight="bold">C, B, E là tên chân. Hình không biểu diễn thứ tự chân thực tế.</text>
+<text x="45" y="505">Kiểm tra mã transistor trước khi cắm. Chĩa đầu LED vào mắt nhận bên ngoài quạt.</text>
+<text x="45" y="541">Quạt dùng nguồn riêng. Giữa hai thiết bị chỉ có tín hiệu hồng ngoại.</text>
+</g></svg>

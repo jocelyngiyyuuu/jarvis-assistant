@@ -62,7 +62,7 @@ class HealthTests(IsolatedAsyncioTestCase):
             await client.on_ready()
         client.start = AsyncMock(side_effect=startup)
         client.close = AsyncMock()
-        with patch.dict(os.environ, {"DISCORD_VOICE_ENABLED":"0", "DISCORD_USER_ID":"1",
+        with patch.dict(os.environ, {"DISCORD_VOICE_ENABLED":"0", "DISCORD_USER_ID":"1", "DISCORD_CHANNEL_ID":"2",
                                      "DISCORD_TOKEN":"test", "DISCORD_VOICE_CHANNEL_ID":"42"}), \
              patch.object(jarvis.discord, "Client", return_value=client), \
              patch.object(jarvis, "discord_client", None), \

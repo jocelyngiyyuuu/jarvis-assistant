@@ -160,6 +160,8 @@ class CodexTerminalTests(unittest.IsolatedAsyncioTestCase):
             followup=SimpleNamespace(send=AsyncMock()))
         async def route(*args, **kwargs):
             jarvis.set_command_response('Đã mở Codex', attachment_path='/private/screenshot.png')
+        self.enterContext(patch.object(jarvis.CORE.security, 'settings', return_value={
+            'discord_enabled': True, 'dangerous_enabled': True}))
         with patch.object(jarvis, 'route_command', side_effect=route), \
              patch.object(jarvis, 'safe_response_attachment', return_value=Path('/private/screenshot.png')), \
              patch.object(jarvis.discord, 'File', return_value='screenshot-file'), \

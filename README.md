@@ -253,7 +253,7 @@ Lưu ý bảo mật:
 - Nếu token từng bị lộ, reset token trong Discord Developer Portal.
 - Bật **Message Content Intent** cho bot Discord.
 - `DISCORD_USER_ID` là allowlist người điều khiển.
-- `DISCORD_CHANNEL_ID` giới hạn bot vào đúng channel; nếu bỏ trống, Jarvis có thể nhận lệnh của chủ ở channel khác mà bot nhìn thấy.
+- Cần cấu hình `DISCORD_USER_ID` và `DISCORD_CHANNEL_ID`. Khi cài mới hoặc khi cấu hình quyền bị hỏng, Jarvis khóa điều khiển từ xa và lệnh nguy hiểm. Bật lại từng quyền trong giao diện Ubuntu.
 
 ## 6. Chạy thử trong Terminal
 
@@ -963,6 +963,21 @@ Không commit các dữ liệu sau:
 - Không báo thao tác thành công trước khi runtime xác minh xong.
 
 ### Hẹn mở máy bằng Discord
+
+Lệnh `bật` hoặc sự kiện iPhone `home` đánh thức hai máy qua Wake-on-LAN,
+bật máy lạnh Turbo ở nhiệt độ đã lưu và bật quạt mức 3 kèm đảo gió. Sau 15 phút
+ESP32 chỉ tắt quạt. Bộ đếm chạy trên bo kể cả khi mất Wi-Fi và mất khi
+bo khởi động lại. Gửi lại `bật` để tính lại 15 phút. Gửi `bật quạt` hoặc
+`mở quạt` để chạy liên tục. `quay quạt` giữ nguyên bộ đếm.
+Lịch bật PC và nút vật lý chỉ đánh thức máy. Xem [cách đặt lịch riêng cho quạt và máy lạnh](esp32/ir_bridge/MAINTENANCE.md) và [cài đặt iPhone](esp32/ir_bridge/IPHONE.md).
+Lệnh `tắt` hoặc `away` tắt ngay quạt và máy lạnh, hủy hẹn giờ quạt và để Jarvis trên Ubuntu xử lý `tắt pc`
+(tắt Windows rồi cho Ubuntu ngủ sâu). Hai phần chạy độc lập. Ubuntu cần
+đang thức và cho phép điều khiển nguồn qua Discord. Lệnh `tắt pc` không
+tác động đến quạt hay máy lạnh, còn `tắt quạt` không tác động đến hai máy.
+
+Lệnh Discord `bật quạt`, `mở quạt`, `quay quạt` (đổi chế độ đảo gió) và `tắt quạt` dùng ESP32 phát IR trực tiếp,
+không cần MQTT. Xem [sơ đồ một LED và cách chuyển từ USB sang Discord](esp32/ir_bridge/MAINTENANCE.md#quạt-inverteck-qua-discord)
+trước khi bật tính năng. Khóa Jarvis trên Ubuntu không khóa ESP32.
 
 ESP32 nhận lệnh của chủ tài khoản trong kênh điều khiển, kể cả khi Ubuntu đang
 ngủ S3. Cấp nguồn riêng cho ESP32 và giữ kết nối Wi-Fi cùng mạng LAN với hai

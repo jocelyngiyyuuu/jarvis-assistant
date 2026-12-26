@@ -11,7 +11,9 @@ VIDEO = "https://www.youtube.com/watch?v=iGJuDHh3blQ&autoplay=1"
 BELL = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga"
 MARKER = re.compile(r"⏰ Báo thức Ubuntu · <t:(\d{10}):T>")
 STATE = Path.home() / ".local/state/jarvis/alarm-last"
-STOP = {"tắt báo thức", "tat bao thuc", "dừng báo thức"}
+STOP = {"tắt báo thức", "tat bao thuc", "dừng báo thức", "dung bao thuc"}
+SCHEDULE = re.compile(r"⏰ ESP32 sẽ mở máy <t:(\d{10}):F>(.*)")
+SKIP = STATE.with_name("alarm-skip")
 PLAYER = """async () => {
   const v = document.querySelector('#movie_player video');
   if (!v) return null;
@@ -28,8 +30,36 @@ PLAYER = """async () => {
 }"""
 
 
+_DEVICE = r"(?:quạt|quat|máy lạnh|may lanh)"
+_TARGETS = rf"{_DEVICE}(?: *(?:và |va |/) *{_DEVICE})?"
+_DEVICE_CLOCK = re.compile(
+    rf"(?:(?:bật|bat|mở|mo|tắt|tat) +{_TARGETS} *(?:sau|lúc|luc).*|"
+    rf"(?:hủy lịch|huỷ lịch|huy lich|lịch|lich) +(?:(?:bật|bat|mở|mo|tắt|tat) +)?{_TARGETS})"
+)
+
+
+_AC_TEMPERATURE = re.compile(
+    r"(?:(?:(?:bật )?máy lạnh|(?:bat )?may lanh|tăng|tang|giảm|giam) [0-9]+ *(?:độ|do|°c)"
+    r"|(?:máy lạnh bao nhiêu độ|may lanh bao nhieu do)\??)"
+)
+
+
 def esp_command(text):
-    text = text.casefold()
+    text = text.strip().casefold()
+    if _DEVICE_CLOCK.fullmatch(text):
+        fan = "quạt" in text or "quat" in text
+        ac = "máy lạnh" in text or "may lanh" in text
+        return ((not fan or os.getenv("ESP32_DISCORD_FAN_ENABLED") == "1")
+                and (not ac or os.getenv("ESP32_DISCORD_AC_ENABLED") == "1"))
+    if _AC_TEMPERATURE.fullmatch(text):
+        return os.getenv("ESP32_DISCORD_AC_ENABLED") == "1"
+    if text in {"bật máy lạnh", "tắt máy lạnh", "bat may lanh", "tat may lanh",
+                "bật turbo", "bat turbo", "tắt turbo", "tat turbo",
+                "bật máy lạnh turbo", "bat may lanh turbo"}:
+        return os.getenv("ESP32_DISCORD_AC_ENABLED") == "1"
+    if text in {"bật quạt", "mở quạt", "tắt quạt", "bat quat", "mo quat", "tat quat",
+                "quay quạt", "quay quat"}:
+        return os.getenv("ESP32_DISCORD_FAN_ENABLED") == "1"
     return text in {"bật", "lịch bật", "lịch mở máy", "hủy lịch bật", "huỷ lịch bật",
                     "hủy lịch mở máy"} or text.startswith(("mở máy lúc", "bật lúc", "bật máy lúc"))
 
@@ -218,6 +248,9 @@ class WakeAlarm:
         if STATE.exists() and STATE.read_text().strip() == str(due):
             return
         STATE.write_text(str(due))
+        if SKIP.exists() and SKIP.read_text().strip() == str(due):
+            print("Jarvis: skipped cancelled alarm.", flush=True)
+            return
         if due <= self.last_unlock:
             print("Jarvis: ignored alarm delivered after unlock.", flush=True)
             return
@@ -253,6 +286,28 @@ class WakeAlarm:
             if msg.author.id == bot_id and MARKER.fullmatch(msg.content):
                 self.accept(msg, bot_id, channel_id)
                 break
+
+    async def skip_scheduled(self, channel, bot_id, channel_id):
+        """Silence only the latest confirmed alarm. Leave ESP32 wake intact."""
+        if not channel or not bot_id or not channel_id or channel.id != channel_id:
+            return None
+        async for msg in channel.history(limit=100):
+            if msg.author.id != bot_id or msg.webhook_id or msg.edited_at:
+                continue
+            text = msg.content.strip()
+            if text in {"Đã hủy lịch bật máy.", "Chưa có lịch bật máy."}:
+                return None
+            match = SCHEDULE.fullmatch(text)
+            if not match:
+                continue
+            due = int(match[1])
+            if not match[2].startswith(" và bật báo thức") or not -180 <= due - time.time() <= 86400:
+                return None
+            SKIP.parent.mkdir(exist_ok=True, parents=True)
+            SKIP.write_text(str(due))
+            await self.stop()
+            return time.strftime("%H:%M", time.localtime(due))
+        return None
 
     async def stop(self):
         if self.task and not self.task.done():

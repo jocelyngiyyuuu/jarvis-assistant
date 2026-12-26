@@ -1,6 +1,8 @@
 """Remote-control security policy and audit log for Jarvis."""
 
 import json
+import os
+import tempfile
 import re
 import sqlite3
 import threading
@@ -42,6 +44,8 @@ def classify_remote_command(command):
     if (parse_codex_request(command) is not None
             or parse_codex_request(normalize_request(command)) is not None):
         return "normal"
+    if command.strip().casefold() == "tắt":
+        return "confirm"
     dangerous = (
         "sleep sau", "ngu sau", "suspend", "huy sleep sau", "shutdown",
         "tat may", "tat pc", "tat thiet bi", "khoi dong lai", "reboot", "xoa file",
@@ -94,7 +98,7 @@ def redact_sensitive(text):
 class RemoteSecurity:
     def __init__(self, data_dir):
         data_dir = Path(data_dir)
-        data_dir.mkdir(parents=True, exist_ok=True)
+        data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.settings_path = data_dir / "security.json"
         self.database_path = data_dir / "security.sqlite3"
         self._lock = threading.Lock()
@@ -124,19 +128,33 @@ class RemoteSecurity:
             )
             connection.commit()
         if not self.settings_path.exists():
-            self._write_settings({"discord_enabled": True, "dangerous_enabled": True})
+            self._write_settings(self._locked())
+
+    @staticmethod
+    def _locked():
+        return {"discord_enabled": False, "dangerous_enabled": False}
 
     def _read_settings(self):
         try:
-            return json.loads(self.settings_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {"discord_enabled": True, "dangerous_enabled": True}
+            value = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return self._locked()
+        if not isinstance(value, dict) or any(
+            type(value.get(key)) is not bool for key in self._locked()
+        ):
+            return self._locked()
+        return value
 
     def _write_settings(self, settings):
-        temporary = self.settings_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.chmod(0o600)
-        temporary.replace(self.settings_path)
+        fd, name = tempfile.mkstemp(prefix=".security-", dir=self.settings_path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(settings, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, self.settings_path)
+        finally:
+            Path(name).unlink(missing_ok=True)
 
     def settings(self):
         with self._lock:

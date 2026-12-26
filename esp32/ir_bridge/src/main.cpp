@@ -1,7 +1,11 @@
 #include <Arduino.h>
+#include <Preferences.h>
+#include "discord_fan.h"
+#include "discord_ac.h"
+#include "ac_repeat.h"
 #include <IRrecv.h>
 #include <IRremoteESP8266.h>
-#include <IRsend.h>
+#include "ir_hardware.h"
 #include <IRutils.h>
 #include <WiFi.h>
 #include <driver/i2s.h>
@@ -10,13 +14,17 @@
 #include <string.h>
 
 void startDiscordWake();
+void pollDeviceSchedules();
 bool discordWakePending();
 int discordWakeStatus();
+uint32_t discordValidPolls();
 bool configureDiscordWake(char *settings);
 
 namespace {
 constexpr uint16_t kReceivePin = 7;
-constexpr uint16_t kTransmitPin = 8;
+constexpr uint16_t kAcTransmitPin = 8;
+constexpr uint16_t kFanTransmitPin = 10;
+static_assert(kAcTransmitPin != kFanTransmitPin, "IR outputs must be separate");
 constexpr uint8_t kWakeButtonPin = 9;
 constexpr uint16_t kWakePort = 9;
 constexpr uint32_t kWakeButtonDebounceMs = 35;
@@ -39,12 +47,15 @@ constexpr uint64_t kFanSwingCode = 0x01FE40BF;
 constexpr uint64_t kFanOffCode = 0x01FEA05F;
 constexpr uint16_t kFanCommandGapMs = 400;
 constexpr uint8_t kFanOffRepeats = 3;
-// A physical button press from the fan remote sends one full NEC frame and
-// one NEC repeat frame about 40 ms later.  Reproduce both frames so the fan
-// sees the same waveform at normal room distance.
-constexpr uint16_t kFanNecRepeatFrames = 1;
 constexpr bool kClapControlEnabled = false;
-constexpr bool kUsbAudioStreaming = true;
+constexpr bool kUsbAudioStreaming = false;
+constexpr bool kMicrophoneEnabled = kUsbAudioStreaming || kClapControlEnabled;
+constexpr bool kLearnInfrared = false;
+// Provisioning is a separate maintenance build, never a serial command.
+#ifndef JARVIS_USB_PROVISIONING
+#define JARVIS_USB_PROVISIONING 0
+#endif
+constexpr bool kUsbProvisioning = JARVIS_USB_PROVISIONING == 1;
 constexpr uint8_t kAudioMagic0 = 0xA5;
 constexpr uint8_t kAudioMagic1 = 0x5A;
 // The INMP441's native level is too quiet for far-field speech after its
@@ -59,8 +70,15 @@ constexpr uint8_t kCommandB[] = {
     0xC3, 0x90, 0x00, 0x00, 0xA0, 0x40, 0x20,
     0x00, 0x80, 0x20, 0x00, 0x45, 0x38};
 
+// Electra transmits the whole state. Keep the captured USB B frame intact.
+constexpr uint8_t kCommandNormal[] = {
+    0xC3, 0x90, 0x00, 0x00, 0xA0, 0x00, 0x20,
+    0x00, 0x80, 0x20, 0x00, 0x45, 0xF8};
+static_assert(sizeof(kCommandNormal) == sizeof(kCommandB), "Invalid AC length");
+
 IRrecv receiver(kReceivePin, kCaptureBufferSize, kCaptureTimeoutMs, true);
-IRsend transmitter(kTransmitPin);
+IrHardware acTransmitter(RMT_CHANNEL_0);
+IrHardware fanTransmitter(RMT_CHANNEL_3);
 decode_results results;
 uint32_t lastStatusMs = 0;
 int32_t audioSamples[kAudioFrames];
@@ -84,6 +102,7 @@ int wakeButtonReading = HIGH;
 int wakeButtonStable = HIGH;
 uint32_t wakeButtonChangedAt = 0;
 uint32_t discordWakeCount = 0;
+FanTimer fanTimer;
 bool fanAssumedOn = false;
 bool fanSwingAssumedOn = false;
 
@@ -120,8 +139,7 @@ void wakeComputers() {
         ++sent;
       }
     }
-    Serial.printf("WOL: %u PACKETS FOR %02X:%02X:%02X:%02X:%02X:%02X\n",
-                  sent, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    Serial.printf("WOL: %u PACKETS SENT\n", sent);
   }
   close(fd);
 }
@@ -160,46 +178,122 @@ void configureWakeWifi(char *settings) {
   Serial.println("WOL: CONNECTING TO WIFI");
 }
 
-void sendCommand(const uint8_t command[], const char *name) {
-  receiver.disableIRIn();
-  transmitter.sendElectraAC(command, sizeof(kCommandA));
+AcRepeat acRepeat;
+AcRequest repeatResult;
+FanIrGap fanIrGap, acIrGap;
+
+bool sendCommand(const uint8_t (&command)[13], const char *name) {
+  // A new IR command, including a USB command, supersedes the saved frame.
+  acRepeat.cancel();
+  if (kLearnInfrared) receiver.disableIRIn();
+  const bool ok = acTransmitter.sendElectraAC(command);
+  acIrGap.mark(millis());
   delay(100);
-  receiver.enableIRIn();
-  Serial.printf("SENT %s via GPIO%u\n", name, kTransmitPin);
+  if (kLearnInfrared) receiver.enableIRIn();
+  Serial.printf("%s %s via GPIO%u\n", ok ? "SENT" : "ERROR", name, kAcTransmitPin);
+  return ok;
+}
+
+AcState acState;
+
+void handleAc(AcRequest request) {
+  AcState next = acState;
+  auto result = next.apply(request);
+  if (next.encode() != acState.encode()) {
+    Preferences prefs;
+    const bool saved = prefs.begin("ac-control", false) &&
+                       prefs.putUChar("state", next.encode()) == 1;
+    prefs.end();
+    // Even if storage fails, never suppress a requested shutdown.
+    if (!saved && result.action != AcCommand::Off) {
+      completedAc.store(AcCommand::Error);
+      return;
+    }
+    acState = next;
+  }
+  if (result.action == AcCommand::Off) {
+    if (!sendCommand(kCommandA, "A")) { completedAc.store(AcCommand::TxError); return; }
+    if (request.repeatOnce) {
+      acRepeat.arm(kCommandA, millis());
+      result.repeatOnce = true;
+    }
+  } else if (result.action == AcCommand::On || result.action == AcCommand::Turbo) {
+    const bool turbo = result.action == AcCommand::Turbo;
+    uint8_t frame[sizeof(kCommandB)];
+    memcpy(frame, turbo ? kCommandB : kCommandNormal, sizeof(frame));
+    setFrameTemperature(frame, result.celsius);
+    if (!sendCommand(frame, turbo ? "TURBO" : "NORMAL")) { completedAc.store(AcCommand::TxError); return; }
+    if (request.repeatOnce && turbo) {
+      acRepeat.arm(frame, millis());
+      result.repeatOnce = true;
+    }
+  }
+  // Report a second transmission only after the driver returns.
+  if (result.repeatOnce) repeatResult = result;
+  else completedAc.store(result);
+}
+
+void serviceAc() {
+  if (!fanIrGap.ready(millis())) return;
+  const auto ac = pendingAc.exchange(AcCommand::None);
+  if (ac.action != AcCommand::None) handleAc(ac);
+  if (!acRepeat.active || pendingAc.load().action != AcCommand::None) return;
+  if (acRepeat.take(millis())) {
+    if (sendCommand(acRepeat.frame, "AC_REPEAT")) completedAc.store(repeatResult);
+    else completedAc.store(AcCommand::TxError);
+  } else if (!acRepeat.active) {
+    // An expired retry must not be reported as sent.
+    repeatResult.repeatOnce = false;
+    completedAc.store(repeatResult);
+  }
+}
+
+void prioritizeAcOff() {
+  // On departure, use the standalone AC off path before any fan bursts.
+  if (!fanIrGap.ready(millis())) return;
+  AcRequest expected(AcCommand::Off, 0, true);
+  if (pendingAc.compare_exchange_strong(expected, AcRequest{}))
+    handleAc(expected);
 }
 
 void setFanToSpeed3() {
-  receiver.disableIRIn();
+  fanTimer.cancel();
+  if (kLearnInfrared) receiver.disableIRIn();
   for (uint8_t press = 0; press < 3; press++) {
-    transmitter.sendNEC(
-        kFanPowerSpeedCode, kNECBits, kFanNecRepeatFrames);
+    fanTransmitter.sendNEC(
+        kFanPowerSpeedCode);
     if (press < 2) delay(kFanCommandGapMs);
   }
   delay(100);
-  receiver.enableIRIn();
+  if (kLearnInfrared) receiver.enableIRIn();
   fanAssumedOn = true;
+  fanIrGap.mark(millis());
   Serial.println("FAN SPEED 3: SENT NEC 0x01FE807F x3");
 }
 
 void toggleFanSwing() {
-  receiver.disableIRIn();
-  transmitter.sendNEC(kFanSwingCode, kNECBits, kFanNecRepeatFrames);
+  if (kLearnInfrared) receiver.disableIRIn();
+  fanTransmitter.sendNEC(kFanSwingCode);
   delay(100);
-  receiver.enableIRIn();
-  fanSwingAssumedOn = !fanSwingAssumedOn;
+  if (kLearnInfrared) receiver.enableIRIn();
+  // A swing command sent while off must not suppress swing on the next start.
+  fanSwingAssumedOn = fanAssumedOn && !fanSwingAssumedOn;
+  fanIrGap.mark(millis());
   Serial.println("FAN SWING: SENT NEC 0x01FE40BF");
 }
 
 void sendFanOff() {
-  receiver.disableIRIn();
+  fanTimer.cancel();
+  if (kLearnInfrared) receiver.disableIRIn();
   for (uint8_t press = 0; press < kFanOffRepeats; press++) {
-    transmitter.sendNEC(kFanOffCode, kNECBits, kFanNecRepeatFrames);
+    fanTransmitter.sendNEC(kFanOffCode);
     if (press + 1 < kFanOffRepeats) delay(kFanCommandGapMs);
   }
   delay(100);
-  receiver.enableIRIn();
+  if (kLearnInfrared) receiver.enableIRIn();
   fanAssumedOn = false;
   fanSwingAssumedOn = false;
+  fanIrGap.mark(millis());
   Serial.println("FAN OFF: SENT NEC 0x01FEA05F x3");
 }
 
@@ -216,6 +310,7 @@ void ensureFanOn() {
   // deliberate voice command.
   setFanToSpeed3();
   delay(kFanCommandGapMs);
+  // Swing is a toggle: repeating it while already swinging would stop it.
   if (!fanSwingAssumedOn) toggleFanSwing();
   Serial.println("FAN STATE: ON SPEED 3 + SWING ON");
 }
@@ -232,6 +327,11 @@ void toggleFanFromDoubleClap() {
 void handleUsbCommand(char *command) {
   constexpr char kWifiPrefix[] = "CMD WOL_WIFI ";
   constexpr char kDiscordPrefix[] = "CMD WOL_DISCORD ";
+  if (!kUsbProvisioning && (strncmp(command, kDiscordPrefix, sizeof(kDiscordPrefix) - 1) == 0 ||
+                            strncmp(command, kWifiPrefix, sizeof(kWifiPrefix) - 1) == 0)) {
+    Serial.println("WOL: USB CONFIG LOCKED");
+    return;
+  }
   if (strncmp(command, kDiscordPrefix, sizeof(kDiscordPrefix) - 1) == 0) {
     const bool saved = configureDiscordWake(command + sizeof(kDiscordPrefix) - 1);
     Serial.println(saved ? "WOL: DISCORD SAVED, RESTART" : "WOL: DISCORD CONFIG FAILED");
@@ -239,6 +339,24 @@ void handleUsbCommand(char *command) {
     configureWakeWifi(command + sizeof(kWifiPrefix) - 1);
   } else if (strcmp(command, "CMD WOL") == 0) {
     wakeComputers();
+  } else if (strcmp(command, "CMD PRIVACY_STATUS") == 0) {
+    Serial.printf("MIC=%s AUDIO=%s CONFIG=%s IR_LEARN=%s\n",
+                  kMicrophoneEnabled ? "ON" : "OFF", kUsbAudioStreaming ? "ON" : "OFF",
+                  kUsbProvisioning ? "OPEN" : "LOCKED", kLearnInfrared ? "ON" : "OFF");
+  } else if (strcmp(command, "CMD IR_CHECK") == 0) {
+    bool acOk = acTransmitter.check();
+    bool fanOk = fanTransmitter.check();
+    Serial.printf("IR_CHECK AC=%d FAN=%d ERRORS=%u,%u\n", int(acOk), int(fanOk),
+                  acTransmitter.errors, fanTransmitter.errors);
+  } else if (strcmp(command, "CMD HEALTH") == 0) {
+    AcBatch probe;
+    probe.consider(1, "máy lạnh bao nhiêu độ");
+    AcState copy = acState;
+    const bool ok = probe.query && copy.apply(AcCommand::Show).celsius == acState.temp;
+    Serial.printf("HEALTH %lu %lu %d %d %d %d %d\n", (unsigned long)millis(),
+                  (unsigned long)discordValidPolls(), discordWakeStatus(),
+                  int(WiFi.status()==WL_CONNECTED), int(Serial.isPlugged()), int(ok),
+                  int(esp_reset_reason()));
   } else if (strcmp(command, "CMD WOL_STATUS") == 0) {
     Serial.printf("WOL: WIFI %s IP %s DISCORD %d WAKE %lu\n",
                   WiFi.status() == WL_CONNECTED ? "CONNECTED" : "OFFLINE",
@@ -261,7 +379,7 @@ void handleUsbCommand(char *command) {
   } else if (strcmp(command, "HELP") == 0) {
     Serial.println(
         "CMD AC_A | CMD AC_B | CMD FAN3 | CMD SWING | CMD OFF | "
-        "CMD DEVICE_ON | CMD DEVICE_OFF | CMD WOL | CMD WOL_STATUS");
+        "CMD DEVICE_ON | CMD DEVICE_OFF | CMD WOL | CMD WOL_STATUS | CMD PRIVACY_STATUS");
   } else {
     Serial.println("IGNORED USB COMMAND");
   }
@@ -274,8 +392,8 @@ void processUsbCommands() {
       if (usbCommandLength > 0 && !usbCommandOverflow) {
         usbCommand[usbCommandLength] = '\0';
         handleUsbCommand(usbCommand);
-        memset(usbCommand, 0, sizeof(usbCommand));
       }
+      memset(usbCommand, 0, sizeof(usbCommand));
       usbCommandLength = 0;
       usbCommandOverflow = false;
     } else if (usbCommandOverflow) {
@@ -284,6 +402,8 @@ void processUsbCommands() {
       usbCommandOverflow = true;
     } else if ((value >= 32 && value != 127) || value == '\t') {
       usbCommand[usbCommandLength++] = value;
+    } else {
+      usbCommandOverflow = true;  // Drop the entire malformed line.
     }
   }
 }
@@ -489,9 +609,10 @@ void setup() {
   Serial.begin(115200);
   delay(1500);
 
-  transmitter.begin();
-  receiver.enableIRIn();
-  const bool microphoneReady = setupMicrophone();
+  acTransmitter.begin(kAcTransmitPin, 3, 50);
+  fanTransmitter.begin(kFanTransmitPin, 1, 33);
+  if (kLearnInfrared) receiver.enableIRIn();
+  const bool microphoneReady = kMicrophoneEnabled && setupMicrophone();
 
   pinMode(kWakeButtonPin, INPUT_PULLUP);
   wakeButtonReading = wakeButtonStable = digitalRead(kWakeButtonPin);
@@ -499,22 +620,25 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin();
+  Preferences acPrefs;
+  if (acPrefs.begin("ac-control", true)) {
+    acState.restore(acPrefs.getUChar("state", 0));
+    acPrefs.end();
+  }
   startDiscordWake();
 
   Serial.println();
   Serial.println("=== JARVIS ESP32 BRIDGE ===");
-  Serial.printf("INMP441 USB audio: %s | SCK=%d WS=%d SD=%d\n",
-                microphoneReady ? "OK" : "FAILED",
-                kMicSckPin, kMicWsPin, kMicSdPin);
-  Serial.printf("IR Receiver: GPIO%u | IR Transmitter: GPIO%u\n", kReceivePin,
-                kTransmitPin);
-  Serial.println("Lenh USB: A = ma thu nhat, B = ma thu hai, H = tro giup.");
-  Serial.println("AUDIO PCM16 16000Hz framed with A5 5A + uint16 length.");
+  Serial.printf("MIC: %s | USB CONFIG: %s | AC TX: GPIO%u | FAN TX: GPIO%u\n",
+                !kMicrophoneEnabled ? "OFF" : (microphoneReady ? "OK" : "FAILED"),
+                kUsbProvisioning ? "OPEN" : "LOCKED", kAcTransmitPin, kFanTransmitPin);
 }
 
 void loop() {
   processUsbCommands();
   processWakeButton();
+  pollDeviceSchedules();
+
   static uint32_t lastWifiAttempt = 0;
   if (WiFi.status() != WL_CONNECTED && millis() - lastWifiAttempt >= 20000) {
     lastWifiAttempt = millis();
@@ -524,6 +648,26 @@ void loop() {
     ++discordWakeCount;
     wakeComputers();
   }
+  prioritizeAcOff();
+  // Keep both AC transmissions together. A newer fan request may overwrite
+  // the pending one while waiting, without blocking the rest of the loop.
+  const bool fanReady = !acRepeat.active && acIrGap.ready(millis());
+  const auto fan = fanReady ? pendingFan.exchange(FanCommand::None) : FanCommand::None;
+  const auto errorsBefore = fanTransmitter.errors;
+  if (fan != FanCommand::None) {
+    if (fan == FanCommand::On || fan == FanCommand::TimedOn) {
+      ensureFanOn();
+      if (fan == FanCommand::TimedOn) fanTimer.start(millis());
+    } else if (fan == FanCommand::Swing) toggleFanSwing();
+    else if (fan == FanCommand::Off) ensureFanOff("DISCORD");
+    completedFan.store(fanTransmitter.errors == errorsBefore ? fan : FanCommand::TxError);
+  }
+  // Keep the cutoff local, even while the Discord task is reconnecting.
+  if (fanReady && fanTimer.expired(millis())) {
+    ensureFanOff("TIMER");
+    completedFan.store(fanTransmitter.errors == errorsBefore ? FanCommand::Off : FanCommand::TxError);
+  }
+  serviceAc();
 
   if (kUsbAudioStreaming) {
     if (Serial) {
@@ -533,9 +677,11 @@ void loop() {
     }
   } else if (kClapControlEnabled) {
     processMicrophone();
+  } else {
+    delay(5);  // No blocking audio read in the normal build.
   }
 
-  if (!kUsbAudioStreaming && receiver.decode(&results)) {
+  if (kLearnInfrared && receiver.decode(&results)) {
     Serial.println("--- IR SIGNAL RECEIVED ---");
     Serial.println(resultToHumanReadableBasic(&results));
     Serial.println("--- END IR SIGNAL ---");
